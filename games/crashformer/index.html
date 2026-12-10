@@ -1,0 +1,1489 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>クラッシュフォーマー (Crashformer)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DotGothic16&display=swap" rel="stylesheet">
+<style>
+:root { color-scheme: light; --page: #ffffff; --ink: #000000; --frame: #000000; --key: #ffffff; --focus: #ffd400; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { color-scheme: dark; --page: #000000; --ink: #ffffff; --frame: #ffffff; --key: #000000; }
+}
+:root[data-theme="dark"] { color-scheme: dark; --page: #000000; --ink: #ffffff; --frame: #ffffff; --key: #000000; }
+:root { box-sizing: border-box; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+*, *::before, *::after { box-sizing: inherit; }
+body { margin: 0; background: var(--page); color: var(--ink); font-family: "DotGothic16", "Hiragino Kaku Gothic ProN", "Yu Gothic", monospace; }
+main { max-width: 1600px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+#stage { position: relative; outline: 2px solid var(--frame); outline-offset: 0; background: #000000; }
+canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; image-rendering: crisp-edges; touch-action: none; }
+canvas:focus { outline: none; }
+canvas:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.legend { margin: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 22px; font-size: 16px; line-height: 1.6; max-width: 80ch; }
+.legend .item { white-space: nowrap; }
+kbd { font: inherit; font-size: 14px; color: var(--ink); background: var(--key); border: 1px solid var(--ink); padding: 0 5px; margin-left: 2px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.touch { display: none; position: absolute; inset: auto 0 0 0; padding: 10px; justify-content: space-between; pointer-events: none; }
+.touch div { display: flex; gap: 10px; align-items: flex-end; }
+.touch button { pointer-events: auto; width: 60px; height: 60px; border: 2px solid #ffffff; background: rgba(0, 0, 0, 0.45); color: #ffffff; font: 20px "DotGothic16", monospace; -webkit-tap-highlight-color: transparent; }
+.touch button.on { background: #ffd400; color: #000000; border-color: #ffd400; }
+.touch .small { width: 42px; height: 42px; font-size: 14px; }
+@media (pointer: coarse) { .touch { display: flex; } }
+</style>
+</head>
+<body>
+<main>
+  <div id="stage">
+    <canvas id="game" tabindex="0" role="application"></canvas>
+    <div class="touch" aria-hidden="true">
+      <div><button data-k="left">◀</button><button data-k="right">▶</button></div>
+      <div><button class="small" data-k="pause">II</button><button data-k="jump">▲</button></div>
+    </div>
+  </div>
+  <p class="legend" id="legend"></p>
+  <div id="live" class="sr" aria-live="polite"></div>
+</main>
+<script>
+/* ---- src/core.js ---- */
+// ================= CORE (no DOM) =================
+const T = 32, PW = 22, PH = 28;
+
+// Every feel knob lives here. Speeds are px/s, accelerations px/s².
+const CFG = {
+  startTime: 10, clockBonus: 3,
+  gravity: 2300, fallMult: 1.25, maxFall: 1100,
+  jumpVel: 720, jumpSpeedBonus: 0.08, jumpCut: 0.45,
+  coyote: 0.1, buffer: 0.12,
+  baseSpeed: 260, baseAccel: 1500,   // quick start up to baseSpeed…
+  rampAccel: 280, maxSpeed: 950,     // …then speed keeps climbing while you hold a direction
+  airAccel: 0.75,
+  turnGround: 1500, turnAir: 900,    // low = slippery turnarounds
+  friction: 520, airDrag: 60,        // low = long slides when you let go
+  starKick: 780, starMin: 450, starGrace: 0.2, starAim: 0.85,
+  stepUp: 10,                        // forgives clipping a ledge by a few pixels
+};
+
+function parseLevel(def) {
+  const H = def.map.length, W = def.map[0].length;
+  const solid = new Uint8Array(W * H);
+  const L = { W, H, solid, spikes: [], spikeAt: new Map(), gold: [], goldAt: new Map(), faces: [], clocks: [], whites: [], start: null, goal: null, saws: [], emitters: [] };
+  // Saws are authored in tile units: size 2 fills a 2x2 block (center on a tile corner), size 1 fills one tile (center on a tile center)
+  for (const s of def.saws) {
+    const r = s.size === 1 ? T / 2 : T;
+    L.saws.push(s.type === 'line'
+      ? { type: 'line', ax: s.x0 * T, ay: s.y0 * T, bx: s.x1 * T, by: s.y1 * T, r, period: s.period, phase: s.phase || 0 }
+      : { type: 'orbit', cx: s.cx * T, cy: s.cy * T, radius: s.radius * T, r, period: s.period, phase: s.phase || 0 });
+  }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const ch = def.map[y][x], X = x * T, Y = y * T;
+    if (ch === '#') solid[y * W + x] = 1;
+    else if ('^v<>'.includes(ch)) { const sp = { tx: x, ty: y, d: ch }; L.spikes.push(sp); L.spikeAt.set(y * W + x, sp); }
+    else if (ch === 'P') L.start = { x: X + T / 2 - PW / 2, y: Y + T - PH };
+    else if (ch === 'G') L.goal = { tx: x, ty: y, x: X + T / 2, y: Y + T, box: { x: X, y: Y - 3 * T, w: 2 * T, h: 4 * T } };
+    else if (ch === 'c') L.clocks.push({ x: X + T / 2, y: Y + T / 2 });
+    else if (ch === 'o') L.whites.push({ x: X + T / 2, y: Y + T / 2 });
+    else if (ch === 'S') {
+      solid[y * W + x] = 1;
+      const b = { tx: x, ty: y, i: L.gold.length }; L.gold.push(b); L.goldAt.set(y * W + x, b);
+    }
+  }
+  const open = (x, y) => x >= 0 && x < W && y >= 0 && y < H && !solid[y * W + x];
+  for (const b of L.gold) {
+    if (open(b.tx - 1, b.ty)) L.faces.push({ x: b.tx * T, y: b.ty * T + T / 2, nx: -1, b });
+    if (open(b.tx + 1, b.ty)) L.faces.push({ x: (b.tx + 1) * T, y: b.ty * T + T / 2, nx: 1, b });
+  }
+  const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+  for (const e of def.emitters) {
+    solid[e.ty * W + e.tx] = 1;
+    const [dx, dy] = DIRS[e.dir];
+    L.emitters.push({ ...e, dx, dy, mx: e.tx * T + T / 2 + dx * (T / 2 + 4), my: e.ty * T + T / 2 + dy * (T / 2 + 4) });
+  }
+  // Each spike points away from the surface it is attached to: the one its character names if that side is solid,
+  // otherwise the floor below, then a wall, then a ceiling.
+  const solidT = (x, y) => (x < 0 || x >= W || y >= H ? true : y < 0 ? false : solid[y * W + x] === 1);
+  const BASE = { '^': [0, 1], 'v': [0, -1], '>': [-1, 0], '<': [1, 0] };
+  for (const sp of L.spikes) {
+    const [bx, by] = BASE[sp.d];
+    if (!solidT(sp.tx + bx, sp.ty + by)) {
+      const d = ['^', '>', '<', 'v'].find(c => solidT(sp.tx + BASE[c][0], sp.ty + BASE[c][1]));
+      if (d) sp.d = d;
+    }
+    const X = sp.tx * T, Y = sp.ty * T;
+    sp.hb = sp.d === '^' ? { x: X + 3, y: Y + 15, w: 26, h: 17 } : sp.d === 'v' ? { x: X + 3, y: Y, w: 26, h: 17 }
+      : sp.d === '>' ? { x: X, y: Y + 3, w: 17, h: 26 } : { x: X + 15, y: Y + 3, w: 17, h: 26 };
+  }
+  return L;
+}
+
+function sawPos(s, t) {
+  if (s.type === 'line') {
+    const u = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / s.period + s.phase);
+    return { x: s.ax + (s.bx - s.ax) * u, y: s.ay + (s.by - s.ay) * u };
+  }
+  const a = 2 * Math.PI * t / s.period + s.phase;
+  return { x: s.cx + Math.cos(a) * s.radius, y: s.cy + Math.sin(a) * s.radius };
+}
+
+const rectHit = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+function circleRect(cx, cy, r, b) {
+  const nx = Math.max(b.x, Math.min(cx, b.x + b.w)), ny = Math.max(b.y, Math.min(cy, b.y + b.h));
+  return (cx - nx) ** 2 + (cy - ny) ** 2 < r * r;
+}
+// Vertical displacement (down = +) after time t for launch speed v0 (negative = up)
+function dispY(v0, t) {
+  const g = CFG.gravity, gf = g * CFG.fallMult, ta = -v0 / g;
+  if (t <= ta) return v0 * t + 0.5 * g * t * t;
+  return -v0 * v0 / (2 * g) + 0.5 * gf * (t - ta) ** 2;
+}
+
+class Game {
+  constructor(L) { this.load(L); }
+  load(L) { this.L = L; this.attempts = 1; this.reset(); }
+  reset() {
+    const L = this.L;
+    this.state = 'ready'; this.time = CFG.startTime; this.elapsed = 0; this.htime = 0; this.hprev = 0;
+    this.p = { x: L.start.x, y: L.start.y, px: L.start.x, py: L.start.y, w: PW, h: PH, vx: 0, vy: 0,
+      grounded: true, coyote: 0, buffer: 0, cut: false, grace: 0, face: 1 };
+    this.clockGot = new Uint8Array(L.clocks.length); this.whiteGot = new Uint8Array(L.whites.length);
+    this.goldCd = new Float32Array(L.gold.length); this.goldHit = new Float32Array(L.gold.length);
+    this.emLast = new Int32Array(L.emitters.length).fill(-1);
+    this.fireballs = []; this.events = []; this.deadT = 0; this.cause = null; this.result = null;
+  }
+  // Copy of the run state that shares the level geometry; used by the route-finding tests
+  clone() {
+    const g = Object.create(Game.prototype);
+    Object.assign(g, this);
+    g.p = { ...this.p }; g.events = [];
+    g.clockGot = this.clockGot.slice(); g.whiteGot = this.whiteGot.slice();
+    g.goldCd = this.goldCd.slice(); g.goldHit = this.goldHit.slice(); g.emLast = this.emLast.slice();
+    g.fireballs = this.fireballs.map(f => ({ ...f }));
+    return g;
+  }
+  emit(type, d = {}) { this.events.push({ type, ...d }); }
+  solidAt(tx, ty) {
+    if (tx < 0 || tx >= this.L.W) return true;
+    if (ty < 0 || ty >= this.L.H) return false;
+    return this.L.solid[ty * this.L.W + tx] === 1;
+  }
+  hits(x, y, w, h) {
+    const x0 = Math.floor(x / T), x1 = Math.floor((x + w - 0.001) / T), y0 = Math.floor(y / T), y1 = Math.floor((y + h - 0.001) / T);
+    for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) if (this.solidAt(tx, ty)) return true;
+    return false;
+  }
+
+  step(dt, inp) {
+    const p = this.p;
+    p.px = p.x; p.py = p.y; this.hprev = this.htime;
+    for (let i = 0; i < this.goldCd.length; i++) { if (this.goldCd[i] > 0) this.goldCd[i] -= dt; if (this.goldHit[i] > 0) this.goldHit[i] = Math.max(0, this.goldHit[i] - dt * 3); }
+    if (this.state === 'ready') {
+      if (!(inp.left || inp.right || inp.jumpPressed)) return;
+      this.state = 'playing'; this.emit('start');
+    }
+    if (this.state === 'dead') {
+      this.htime += dt; this.updateFire(dt);
+      if ((this.deadT -= dt) <= 0) { this.attempts++; this.reset(); this.emit('respawn'); }
+      return;
+    }
+    if (this.state === 'won') { this.htime += dt; this.updateFire(dt); return; }
+    this.htime += dt; this.elapsed += dt;
+    this.updatePlayer(dt, inp);
+    if (this.state !== 'playing') return;
+    this.updateFire(dt);
+    this.checkWorld();
+    if (this.state !== 'playing') return;
+    const before = this.time;
+    this.time -= dt;
+    if (this.time < 3 && Math.ceil(this.time) < Math.ceil(before)) this.emit('tick');
+    if (this.time <= 0) { this.time = 0; this.die('time'); }
+  }
+
+  updatePlayer(dt, inp) {
+    const p = this.p, c = CFG;
+    let dir = inp.left && inp.right ? inp.lastDir : inp.left ? -1 : inp.right ? 1 : 0;
+    p.buffer = inp.jumpPressed ? c.buffer : Math.max(0, p.buffer - dt);
+    p.coyote = p.grounded ? c.coyote : Math.max(0, p.coyote - dt);
+    if (p.grace > 0) p.grace -= dt;
+    else if (dir) {
+      const sv = Math.sign(p.vx);
+      if (sv === 0 || sv === dir) {
+        const sp = Math.abs(p.vx);
+        const a = (sp < c.baseSpeed ? c.baseAccel : c.rampAccel) * (p.grounded ? 1 : c.airAccel);
+        p.vx = dir * Math.max(sp, Math.min(c.maxSpeed, sp + a * dt));
+      } else {
+        p.vx += dir * (p.grounded ? c.turnGround : c.turnAir) * dt;
+        if (p.grounded && Math.abs(p.vx) > 150) this.emit('skid', { x: p.x + p.w / 2, y: p.y + p.h, dir });
+      }
+    } else {
+      const sp = Math.max(0, Math.abs(p.vx) - (p.grounded ? c.friction : c.airDrag) * dt);
+      p.vx = Math.sign(p.vx) * sp;
+    }
+    if (Math.abs(p.vx) > 40) p.face = Math.sign(p.vx); else if (dir) p.face = dir;
+    if (p.buffer > 0 && (p.grounded || p.coyote > 0)) {
+      p.vy = -(c.jumpVel + c.jumpSpeedBonus * Math.abs(p.vx));
+      p.grounded = false; p.coyote = 0; p.buffer = 0; p.cut = true;
+      this.emit('jump', { x: p.x + p.w / 2, y: p.y + p.h, speed: Math.abs(p.vx) });
+    }
+    if (p.cut && !inp.jump && p.vy < 0) { p.vy *= c.jumpCut; p.cut = false; }
+    if (p.vy >= 0) p.cut = false;
+    p.vy = Math.min(c.maxFall, p.vy + (p.vy > 0 ? c.gravity * c.fallMult : c.gravity) * dt);
+    this.moveX(dt, dir);
+    this.moveY(dt, dir);
+  }
+
+  moveX(dt, dir) {
+    const p = this.p, movedRight = p.vx > 0;
+    p.x += p.vx * dt;
+    if (!this.hits(p.x, p.y, p.w, p.h)) return;
+    if (this.starBounce(movedRight)) return;
+    if (p.vx !== 0 && this.tryStepUp()) return;
+    const impact = Math.abs(p.vx);
+    this.pushOut(movedRight);
+    p.vx = 0;
+    if (impact > 180) this.emit('wall', { x: movedRight ? p.x + p.w : p.x, y: p.y + p.h / 2, speed: impact, side: movedRight ? 1 : -1 });
+  }
+  pushOut(movedRight) {
+    const p = this.p;
+    if (!this.hits(p.x, p.y, p.w, p.h)) return;
+    if (movedRight) p.x = Math.floor((p.x + p.w) / T) * T - p.w; else p.x = (Math.floor(p.x / T) + 1) * T;
+  }
+  tryStepUp() {
+    const p = this.p, bottom = p.y + p.h, top = Math.floor((bottom - 0.01) / T) * T, lift = bottom - top;
+    if (lift <= 0 || lift > CFG.stepUp || this.hits(p.x, top - p.h, p.w, p.h)) return false;
+    p.y = top - p.h; if (p.vy > 0) p.vy = 0;
+    return true;
+  }
+  moveY(dt, dir) {
+    const p = this.p, was = p.grounded;
+    p.y += p.vy * dt;
+    if (this.hits(p.x, p.y, p.w, p.h)) {
+      if (p.vy > 0) {
+        p.y = Math.floor((p.y + p.h) / T) * T - p.h;
+        if (!was && p.vy > 250) this.emit('land', { x: p.x + p.w / 2, y: p.y + p.h, vy: p.vy });
+        p.vy = 0;
+      } else if (p.vy < 0) {
+        let nudged = false;
+        const order = p.vx < 0 ? [-1, 1] : [1, -1];
+        for (let n = 1; n <= 7 && !nudged; n++) for (const s of order) {
+          if (!this.hits(p.x + s * n, p.y, p.w, p.h)) { p.x += s * n; nudged = true; break; }
+        }
+        if (!nudged) { p.y = (Math.floor(p.y / T) + 1) * T; p.vy = 0; p.cut = false; this.emit('bonk'); }
+      }
+    }
+    p.grounded = p.vy >= 0 && this.hits(p.x, p.y + p.h, p.w, 1);
+  }
+
+  // Running into the side of a star block keeps your speed and sends you back the way you came.
+  starBounce(movedRight) {
+    const p = this.p, L = this.L;
+    const tx = movedRight ? Math.floor((p.x + p.w - 0.001) / T) : Math.floor(p.x / T);
+    const y0 = Math.floor(p.y / T), y1 = Math.floor((p.y + p.h - 0.001) / T);
+    let blk = null, best = 0;
+    for (let ty = y0; ty <= y1; ty++) {
+      const b = L.goldAt.get(ty * L.W + tx);
+      if (!b || this.goldCd[b.i] > 0) continue;
+      const ov = Math.min(p.y + p.h, (ty + 1) * T) - Math.max(p.y, ty * T);
+      if (ov > best) { best = ov; blk = b; }
+    }
+    if (!blk) return false;
+    const nx = movedRight ? -1 : 1, face = { x: movedRight ? blk.tx * T : (blk.tx + 1) * T, y: blk.ty * T + T / 2, nx };
+    const speed = Math.max(Math.abs(p.vx), CFG.starMin);
+    this.pushOut(movedRight);
+    p.vx = nx * speed;
+    p.vy = this.aimKick(face, speed);
+    p.grounded = false; p.coyote = 0; p.buffer = 0; p.cut = false; p.grace = CFG.starGrace; p.face = nx;
+    this.goldCd[blk.i] = 0.15; this.goldHit[blk.i] = 1;
+    this.emit('bounce', { x: face.x, y: face.y, nx, speed, tx: blk.tx, ty: blk.ty });
+    return true;
+  }
+  // Light aim assist: if another gold star faces back at this one, tune the kick to arrive at its height.
+  aimKick(s, speed) {
+    const p = this.p, cx = p.x + p.w / 2, cy = p.y + p.h / 2, base = -CFG.starKick;
+    let best = null, score = Infinity;
+    for (const t of this.L.faces) {
+      if (t.nx !== -s.nx) continue;
+      const dx = (t.x - cx) * s.nx, dy = t.y - cy;
+      if (dx < 40 || dx > 520 || dy > 60 || dy < -300) continue;
+      const sc = (dy <= -24 ? 0 : 1000) + Math.abs(dy) + dx * 0.2;
+      if (sc < score) { score = sc; best = t; }
+    }
+    if (!best) return base;
+    const t = Math.max(0.05, (Math.abs(best.x - cx) - p.w / 2) / speed), target = best.y - cy;
+    let lo = -1150, hi = -300;
+    for (let i = 0; i < 28; i++) { const m = (lo + hi) / 2; if (dispY(m, t) > target) hi = m; else lo = m; }
+    const v = base + ((lo + hi) / 2 - base) * CFG.starAim;
+    return Math.max(-1150, Math.min(-350, v));
+  }
+
+  updateFire(dt) {
+    const E = this.L.emitters;
+    for (let i = 0; i < E.length; i++) {
+      const e = E[i];
+      if (this.htime < e.offset) continue;
+      const n = Math.floor((this.htime - e.offset) / e.interval);
+      if (n > this.emLast[i]) {
+        this.emLast[i] = n;
+        this.fireballs.push({ x: e.mx, y: e.my, vx: e.dx * e.speed, vy: e.dy * e.speed, g: e.grav, sy: e.my, life: e.life, ei: i });
+      }
+    }
+    for (const f of this.fireballs) {
+      f.vy += f.g * dt; f.x += f.vx * dt; f.y += f.vy * dt; f.life -= dt;
+      const tx = Math.floor(f.x / T), ty = Math.floor(f.y / T), em = E[f.ei];
+      const own = tx === em.tx && ty === em.ty;
+      if (f.life <= 0 || (f.g > 0 && f.vy > 0 && f.y > f.sy) || (!own && this.solidAt(tx, ty))) {
+        f.dead = true; if (f.life > 0 && f.g === 0) this.emit('fizzle', { x: f.x, y: f.y });
+      }
+    }
+    if (this.fireballs.some(f => f.dead)) this.fireballs = this.fireballs.filter(f => !f.dead);
+  }
+
+  checkWorld() {
+    const p = this.p, L = this.L;
+    const hb = { x: p.x + 3, y: p.y + 4, w: p.w - 6, h: p.h - 6 }, body = { x: p.x, y: p.y, w: p.w, h: p.h };
+    const x0 = Math.floor(hb.x / T), x1 = Math.floor((hb.x + hb.w) / T), y0 = Math.floor(hb.y / T), y1 = Math.floor((hb.y + hb.h) / T);
+    for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+      const s = L.spikeAt.get(ty * L.W + tx);
+      if (s && rectHit(hb, s.hb)) return this.die('spike');
+    }
+    for (const s of L.saws) { const q = sawPos(s, this.htime); if (circleRect(q.x, q.y, s.r - 4, hb)) return this.die('saw'); }
+    for (const f of this.fireballs) if (circleRect(f.x, f.y, 8, hb)) return this.die('fire');
+    if (p.y > L.H * T + 60) return this.die('fall');
+    L.clocks.forEach((c, i) => {
+      if (this.clockGot[i] || !circleRect(c.x, c.y, 15, body)) return;
+      this.clockGot[i] = 1; this.time += CFG.clockBonus; this.emit('clock', { x: c.x, y: c.y });
+    });
+    L.whites.forEach((w, i) => {
+      if (this.whiteGot[i] || !circleRect(w.x, w.y, 15, body)) return;
+      this.whiteGot[i] = 1; this.emit('white', { x: w.x, y: w.y });
+    });
+    if (rectHit(body, L.goal.box)) {
+      this.state = 'won';
+      const sum = a => a.reduce((n, v) => n + v, 0);
+      this.result = { elapsed: this.elapsed, left: this.time, whites: sum(this.whiteGot), clocks: sum(this.clockGot), attempts: this.attempts };
+      this.emit('win', { x: L.goal.x, y: L.goal.y });
+    }
+  }
+  die(cause) {
+    const p = this.p;
+    this.state = 'dead'; this.cause = cause; this.deadT = cause === 'time' ? 1.1 : 0.6;
+    this.emit('die', { x: p.x + p.w / 2, y: p.y + p.h / 2, cause });
+  }
+}
+
+if (typeof module !== 'undefined') module.exports = { T, PW, PH, CFG, parseLevel, sawPos, Game };
+
+/* ---- src/levels.js ---- */
+// ================= LEVELS =================
+// Levels are drawn on a tile grid. Every coordinate in this file is a tile number (one tile is 16 px on screen).
+// Tiles: # ground  ^ v < > spikes  S star block  c clock  o white star  P start  G finish flag
+function makeMap(W, H) {
+  const g = Array.from({ length: H }, () => Array(W).fill(' '));
+  const inb = (x, y) => x >= 0 && x < W && y >= 0 && y < H;
+  const m = {
+    W, H, saws: [], emitters: [],
+    fill(x0, y0, x1, y1, c = '#') { for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (inb(x, y)) g[y][x] = c; },
+    clear(x0, y0, x1, y1) { m.fill(x0, y0, x1, y1, ' '); },
+    set(x, y, c) { if (inb(x, y)) g[y][x] = c; },
+    // A pit through the ground: clears `depth` rows starting at `top`, with spikes lining the bottom
+    pit(x0, x1, top, depth = 3) { m.clear(x0, top, x1, top + depth - 1); m.fill(x0, top + depth, x1, top + depth, '^'); },
+    // Saw on a straight track. size 2 fills a 2x2 block and sits on tile corners; size 1 fills a tile and sits on tile centers.
+    saw(x0, y0, x1, y1, { size = 2, period = 1.5, phase = 0 } = {}) { m.saws.push({ type: 'line', x0, y0, x1, y1, size, period, phase }); },
+    orbit(cx, cy, radius, { size = 1, period = 2, phase = 0 } = {}) { m.saws.push({ type: 'orbit', cx, cy, radius, size, period, phase }); },
+    // Launcher in tile (tx, ty) firing up, down, left or right. Fireball speeds are in world units per second.
+    fire(tx, ty, dir, { speed = 330, grav = 0, interval = 1.5, offset = 0, life = 2 } = {}) { m.emitters.push({ tx, ty, dir, speed, grav, interval, offset, life }); },
+    // A fire geyser: set it into the top tile of a floor (or the top of a post) so its muzzle opens onto clear air
+    geyser(tx, ty, { interval = 1.6, offset = 0, speed = 960 } = {}) { m.fire(tx, ty, 'up', { speed, grav: 1800, interval, offset, life: 2 }); },
+    done() { return { map: g.map(r => r.join('')), saws: m.saws, emitters: m.emitters }; },
+  };
+  return m;
+}
+
+// ---------- 1. First run ----------
+function level1() {
+  const m = makeMap(308, 30), { fill, set, pit } = m;
+  fill(0, 0, 0, 29); fill(0, 24, 173, 29); set(3, 23, 'P');
+  fill(13, 21, 16, 21); set(15, 20, 'c');                               // runway ledge clock
+  set(27, 23, '^');
+  pit(50, 59, 24);
+  pit(74, 79, 24); set(78, 25, 'o'); set(80, 26, 'S');                  // white star 1: dive in, a star block saves you
+  fill(90, 22, 92, 23); pit(93, 104, 24); set(102, 17, 'c');            // launch block over the long pit
+  fill(120, 14, 155, 19); set(138, 20, 'c');                            // saw corridor
+  for (let i = 0; i < 4; i++) m.saw(127 + 8 * i, 21, 127 + 8 * i, 23, { period: 1.28, phase: -i * Math.PI / 2 });
+  fill(158, 21, 162, 21); set(160, 16, 'o'); m.orbit(160.5, 16.5, 2, { period: 2.4 });   // white star 2 in the orbit
+  fill(166, 9, 166, 20);                                                // staircase shaft
+  fill(174, 10, 197, 29); fill(198, 17, 201, 29); fill(202, 12, 235, 29);
+  set(174, 23, 'S'); set(166, 19, 'S'); set(174, 15, 'S'); set(166, 11, 'S');
+  m.geyser(190, 10, { offset: 0 }); set(190, 5, 'c');                  // a fire vent in the plateau, with its clock above
+  set(198, 16, '^'); set(202, 16, 'S'); set(197, 13, 'S'); set(199, 14, 'o');           // the well: white star 3
+  m.geyser(211, 12, { offset: 0.8 });
+  fill(222, 10, 225, 11); m.fire(222, 11, 'left', { interval: 1.25, offset: 0.3, life: 1.6 });   // cannon tower
+  set(231, 5, 'c');
+  fill(236, 15, 245, 29); fill(246, 18, 255, 29); fill(256, 21, 265, 29); fill(266, 24, 306, 29);   // descent
+  set(247, 17, 'c'); m.orbit(241.5, 12.5, 2, { period: 1.9, phase: Math.PI / 2 });
+  fill(307, 0, 307, 29);                                                // finale: under the flag, off the end wall
+  fill(291, 15, 291, 21); fill(292, 21, 300, 21); m.fire(291, 20, 'left', { speed: 300, interval: 1.4, life: 2.4 });
+  set(297, 20, 'G'); set(307, 23, 'S');
+  return m.done();
+}
+
+
+// ---------- 2. Saw mill ----------
+function level2() {
+  const m = makeMap(420, 30), { fill, set, clear } = m;
+  fill(0, 0, 0, 29); fill(0, 24, 170, 29); set(3, 23, 'P');
+  // floor sweeper, with a clock above its lane
+  m.saw(16, 23, 30, 23, { period: 2.6 }); set(23, 19, 'c');
+  set(37, 23, '^'); set(38, 23, '^');
+  // the wheel hall: four giant saw wheels; white star 1 sits at the hub of wheel 3
+  fill(44, 0, 108, 8);
+  [58, 72, 86, 100].forEach((x, i) => m.orbit(x, 17, 6, { size: 2, period: 2.0, phase: i * 1.9 }));
+  set(65, 19, 'c');
+  fill(84, 21, 86, 21); set(85, 16, 'o'); set(86, 18, 'c');            // the hub detour pays for itself
+  // conveyor: stepping platforms over a spike carpet, each patrolled by a saw
+  fill(113, 23, 158, 23, '^');
+  fill(114, 21, 125, 21); fill(130, 21, 141, 21); fill(146, 21, 157, 21);
+  m.saw(115.5, 20.5, 124.5, 20.5, { size: 1, period: 1.6 });
+  m.saw(131.5, 20.5, 140.5, 20.5, { size: 1, period: 1.4, phase: 1 });
+  m.saw(147.5, 20.5, 156.5, 20.5, { size: 1, period: 1.2, phase: 2 });
+  set(135, 16, 'c');
+  clear(127, 23, 128, 23); set(127, 23, 'o');                           // white star 2: drop into the notch, jump back out
+  // saw shaft: climb six star blocks while a saw rides up and down the middle
+  fill(162, 5, 162, 21); fill(171, 10, 171, 29); fill(171, 10, 262, 11);
+  set(171, 23, 'S'); set(162, 20, 'S'); set(171, 17, 'S'); set(162, 14, 'S'); set(171, 11, 'S'); set(162, 8, 'S');
+  m.saw(166.5, 21.5, 166.5, 9.5, { size: 1, period: 2.6 });
+  // the bridge over the void: saws pop up through two gaps; the third gap drops to white star 3
+  fill(172, 28, 262, 28, '^'); fill(172, 29, 262, 29);
+  clear(190, 10, 193, 11); m.saw(192, 13, 192, 9, { period: 1.8 }); set(191, 5, 'c');
+  clear(208, 10, 211, 11); m.saw(210, 13, 210, 9, { period: 1.6, phase: 1.5 });
+  clear(226, 10, 229, 11);                                              // a plain gap: falling in finds the hidden walkway
+  fill(226, 19, 262, 19); set(236, 18, '^'); set(237, 18, '^'); set(231, 16, 'c');
+  m.saw(240.5, 18.5, 258.5, 18.5, { size: 1, period: 2.2 }); set(250, 18, 'o');
+  set(250, 7, 'c');
+  // descent, then a long saw wave at full speed
+  fill(263, 16, 272, 29); fill(273, 20, 282, 29); fill(283, 24, 418, 29);
+  m.orbit(272.5, 14.5, 2, { period: 1.7 }); set(278, 16, 'c');
+  set(292, 23, '^'); set(293, 23, '^');
+  for (let k = 0; k < 6; k++) m.saw(300 + 8 * k, 19, 300 + 8 * k, 23, { period: 1.4, phase: -k * 1.2 });
+  set(336, 19, 'c');
+  // finale: off the end wall, across a pillar, and back up to the flag
+  fill(419, 0, 419, 29); set(419, 23, 'S'); set(419, 17, 'S');
+  fill(409, 18, 409, 21); set(409, 20, 'S');
+  fill(396, 15, 412, 15); set(399, 14, 'G');
+  return m.done();
+}
+
+// ---------- 3. Ascent ----------
+// A Z-shaped climb: right along the bottom, up a shaft, back left, up, right, up, and left to the flag at the top.
+function level3() {
+  const m = makeMap(84, 82), { fill, set, clear } = m;
+  fill(0, 0, 1, 81); fill(82, 0, 83, 81); fill(0, 78, 83, 81);
+  fill(81, 9, 81, 81);                                                  // shared right wall of shafts 1 and 3
+  fill(72, 61, 72, 75); fill(44, 58, 71, 59);                           // shaft 1 left wall, ledge above it
+  fill(34, 55, 40, 55); fill(24, 52, 31, 52); fill(13, 49, 21, 49); fill(2, 49, 12, 49);   // stepping platforms to shaft 2
+  fill(10, 31, 10, 46); fill(11, 31, 71, 32);                           // shaft 2 right wall, middle run
+  fill(72, 14, 72, 28); fill(72, 31, 80, 32); fill(2, 11, 71, 12);      // shaft 3 left wall and floor, summit run
+  set(4, 77, 'P');
+  // bottom run: two fire geysers and a saw circling a clock; white star 1 hangs over the second geyser
+  set(14, 77, '^'); set(15, 77, '^');
+  m.geyser(25, 78);
+  m.orbit(40.5, 73.5, 2, { period: 2 }); set(40, 73, 'c');
+  m.geyser(53, 78, { offset: 0.8 }); set(53, 73, 'o');
+  // shaft 1, with a saw riding up and down
+  set(81, 77, 'S'); set(72, 74, 'S'); set(81, 71, 'S'); set(72, 68, 'S'); set(81, 65, 'S'); set(72, 62, 'S'); set(81, 59, 'S');
+  m.saw(76.5, 75.5, 76.5, 61.5, { size: 1, period: 2.0 });
+  // back left: a ledge, then stepping platforms over the drop, with a geyser firing up between them
+  set(60, 57, '^'); set(61, 57, '^'); m.orbit(52.5, 55.5, 2, { period: 1.8 }); set(48, 54, 'c');
+  fill(32, 60, 33, 60); m.geyser(32, 60, { offset: 0.4 }); set(27, 47, 'c');
+  // shaft 2, with cannons firing across it; white star 2 and a clock sit off the bounce path
+  set(1, 48, 'S'); set(10, 45, 'S'); set(1, 42, 'S'); set(10, 39, 'S'); set(1, 36, 'S'); set(10, 33, 'S'); set(1, 30, 'S');
+  m.fire(1, 44, 'right', { speed: 300, interval: 1.6, life: 1.2 }); m.fire(1, 38, 'right', { speed: 300, interval: 1.6, offset: 0.8, life: 1.2 });
+  set(3, 33, 'o');
+  // middle run, rightward: spike strips and a fire vent between them
+  fill(28, 30, 30, 30, '^'); m.geyser(39, 31, { offset: 0.3 }); fill(52, 30, 54, 30, '^');
+  set(40, 27, 'c'); set(60, 25, 'c');
+  // shaft 3: spikes line the walls between the star blocks
+  set(81, 30, 'S'); set(72, 27, 'S'); set(81, 24, 'S'); set(72, 21, 'S'); set(81, 18, 'S'); set(72, 15, 'S'); set(81, 12, 'S');
+  for (const y of [17, 18, 19, 23, 24, 25]) set(73, y, '>');
+  for (const y of [14, 15, 16, 20, 21, 22, 26, 27, 28]) set(80, y, '<');
+  // summit run, leftward to the flag; white star 3 is on a perch reached off a hanging star block
+  set(58, 10, '^'); set(59, 10, '^'); m.orbit(44.5, 7.5, 2, { period: 1.6 }); set(44, 7, 'c');
+  fill(30, 2, 30, 6); set(30, 6, 'S'); fill(33, 4, 40, 4); set(36, 3, 'o');
+  set(16, 10, '^'); set(17, 10, '^'); set(20, 6, 'c');
+  set(5, 10, 'G');
+  return m.done();
+}
+
+// ---------- 4. Furnace ----------
+function level4() {
+  const m = makeMap(440, 34), { fill, set, clear } = m;
+  fill(0, 0, 0, 33); fill(439, 0, 439, 33);
+  fill(0, 26, 110, 33); fill(48, 16, 110, 19);                          // entry floor, fire-rain corridor ceiling
+  fill(111, 28, 125, 33); fill(126, 30, 168, 33);                       // two steps down into the furnace
+  fill(166, 6, 255, 9); fill(169, 31, 256, 33);                         // furnace chamber ceiling and floor
+  fill(256, 6, 256, 23); fill(257, 26, 264, 33); fill(265, 10, 400, 33);   // chimney walls and floor, the rooftop block
+  fill(401, 26, 438, 33);                                               // ground after the drop
+  set(3, 25, 'P');
+  // a row of geysers firing in turn; the clock sits in the second fire column
+  for (let k = 0; k < 3; k++) m.geyser(15 + 8 * k, 26, { interval: 1.5, offset: k * 0.5 });   // three fire vents firing in turn
+  fill(18, 25, 19, 25, '^'); fill(26, 25, 27, 25, '^');               // spike strips between them
+  set(23, 21, 'c');
+  // fire rain: eight droppers in the corridor ceiling
+  for (let k = 0; k < 8; k++) m.fire(58 + 7 * k, 19, 'down', { speed: 420, interval: 0.9, offset: k * 0.22, life: 1 });
+  set(75, 21, 'c');
+  // molten floor with stepping platforms and geysers between them
+  fill(126, 29, 166, 29, '^');
+  fill(134, 26, 138, 26); fill(144, 26, 148, 26); fill(154, 26, 158, 26);
+  fill(141, 28, 141, 29); m.geyser(141, 27, { offset: 0.2 }); fill(151, 28, 151, 29); m.geyser(151, 27, { offset: 0.9 });   // fire posts rise from the molten floor
+  set(146, 21, 'c');
+  // furnace chamber: pillars rising from a spike floor, fire dripping from the ceiling
+  fill(169, 30, 255, 30, '^');
+  [[170, 27], [180, 25], [191, 27], [202, 24], [213, 26], [224, 24], [235, 27], [246, 25]].forEach(([x, y]) => fill(x, y, x + 3, 30));
+  for (const [x, o] of [[186, 0], [197, 0.4], [208, 0.8], [219, 0.2], [230, 0.6], [241, 1.0]]) m.fire(x, 9, 'down', { speed: 380, interval: 1.2, offset: o, life: 1.6 });
+  fill(197, 28, 197, 30); set(197, 27, 'o');                            // white star 1: a one-tile perch under the drip
+  set(208, 19, 'c'); set(230, 19, 'c');
+  // the chimney: climb six star blocks while a geyser fires up the middle
+  set(265, 25, 'S'); set(256, 22, 'S'); set(265, 19, 'S'); set(256, 16, 'S'); set(265, 13, 'S'); set(256, 10, 'S');
+  m.geyser(260, 26, { interval: 1.8, offset: 0.5 });
+  // rooftop run: fire pits through the roof
+  for (const [x, o] of [[291, 0], [311, 0.6], [351, 0.3], [371, 0.9]]) m.geyser(x, 10, { offset: o });   // fire vents in the roof
+  clear(331, 10, 331, 11); m.geyser(331, 12, { offset: 1.2 }); set(331, 11, 'o');   // white star 2: drop into a vent's slot and hop out before it fires
+  set(320, 9, '^'); set(321, 9, '^'); set(340, 5, 'c'); set(381, 9, '^'); set(382, 9, '^'); set(360, 4, 'c');
+  // the drop: ping-pong between two star blocks for white star 3
+  fill(412, 12, 412, 18); set(412, 16, 'S'); set(400, 13, 'S'); set(406, 9, 'o');
+  // the last stretch: two geysers guard the flag
+  m.geyser(415, 26); m.geyser(423, 26, { offset: 0.7 }); fill(418, 25, 419, 25, '^');
+  set(418, 21, 'c'); set(432, 25, 'G');
+  return m.done();
+}
+
+// ---------- 5. Plunge ----------
+// Downward: each floor stops short of the wall; you fall to the floor below and a star block throws you back the other way.
+function level5() {
+  const m = makeMap(74, 114), { fill, set, clear } = m;
+  fill(0, 0, 1, 113); fill(72, 0, 73, 113); fill(0, 112, 73, 113);
+  fill(2, 12, 55, 13); fill(18, 26, 71, 27); fill(2, 40, 55, 41); fill(36, 54, 71, 55);   // floors 1-4
+  fill(29, 42, 29, 81); fill(36, 56, 36, 71);                           // the chute; it opens to the right at the bottom
+  fill(2, 82, 55, 83); fill(18, 96, 71, 97); fill(2, 110, 71, 111);      // floors 5-7
+  set(4, 11, 'P');
+  // floor 1, rightward
+  set(16, 11, '^'); set(17, 11, '^'); fill(28, 9, 31, 9); set(30, 7, 'c'); m.orbit(44.5, 8.5, 3, { period: 1.8 });
+  for (let y = 22; y <= 25; y++) set(72, y, 'S');
+  // floor 2, leftward: saws sweep along the floor
+  m.saw(50.5, 25.5, 60.5, 25.5, { size: 1, period: 1.6 }); m.saw(24.5, 25.5, 34.5, 25.5, { size: 1, period: 2.0, phase: 1 }); set(40, 21, 'c');
+  for (let y = 36; y <= 39; y++) set(1, y, 'S');
+  // floor 3, rightward: geysers through the floor; white star 1 floats out over the drop, for a high jump off the edge
+  for (const [x, o] of [[19, 0], [35, 0.5], [49, 1.0]]) m.geyser(x, 40, { offset: o });   // fire vents in the floor
+  set(27, 35, 'c'); set(66, 37, 'o');
+  for (let y = 50; y <= 53; y++) set(72, y, 'S');
+  // floor 4, leftward: fire drips from the floor above, then you drop into the chute
+  for (const [x, o] of [[40, 0], [46, 0.45], [52, 0.9]]) m.fire(x, 41, 'down', { speed: 380, interval: 1.4, offset: o, life: 1.6 });
+  set(56, 49, 'c');
+  // the chute: steer around spike outcrops while falling; white star 2 hugs the left wall; a star block at the bottom sends you on
+  for (const y of [65, 66, 75, 76]) set(30, y, '>');
+  for (const y of [70, 71]) set(35, y, '<');
+  set(34, 59, 'c'); set(30, 72, 'o');
+  for (let y = 78; y <= 81; y++) set(29, y, 'S');
+  // floor 5, rightward: a cannon fires back along the floor
+  m.fire(72, 81, 'left', { speed: 320, interval: 1.6, life: 3 });
+  fill(44, 81, 46, 81, '^'); set(50, 77, 'c');
+  for (let y = 92; y <= 95; y++) set(72, y, 'S');
+  // floor 6, leftward: saw gates hang from the floor above; white star 3 waits between two of them
+  [50, 42, 34, 26].forEach((x, k) => m.saw(x, 89, x, 95, { period: 1.4, phase: k * 1.3 }));
+  set(38, 91, 'o'); set(22, 91, 'c');
+  for (let y = 106; y <= 109; y++) set(1, y, 'S');
+  // floor 7, rightward to the flag
+  for (const [x, o] of [[31, 0.2], [49, 0.9]]) m.geyser(x, 110, { offset: o });
+  set(40, 105, 'c'); set(66, 109, 'G');
+  return m.done();
+}
+
+// ---------- 6. Gauntlet ----------
+// Everything at once, and the longest run: each section remixes an earlier level's signature challenge.
+function level6() {
+  const m = makeMap(520, 40), { fill, set, clear, pit } = m;
+  fill(0, 0, 0, 39); fill(519, 0, 519, 39);
+  fill(0, 32, 141, 39); fill(60, 0, 130, 12);                           // opening floor, wheel hall ceiling
+  fill(132, 9, 132, 29); fill(141, 11, 141, 39); fill(141, 11, 249, 12);   // shaft walls, the bridge
+  fill(142, 38, 249, 38, '^'); fill(142, 39, 249, 39);
+  fill(250, 21, 250, 31); fill(257, 2, 257, 25); fill(250, 32, 518, 39);   // the chute (the walkway under the bridge drops into it), then the long floor
+  fill(509, 20, 509, 29); fill(486, 17, 512, 17);                       // finale pillar and flag platform
+  set(3, 31, 'P');
+  // 1. a floor sweeper, then two spike pits; white star 1 is a dive into the second, with a star block to escape
+  m.saw(14, 31, 26, 31, { period: 2.2 }); set(20, 27, 'c');
+  pit(34, 41, 32); pit(48, 53, 32); set(52, 33, 'o'); set(54, 34, 'S');
+  // 2. the wheel hall, with fire dripping between the wheels
+  [72, 86, 100, 114].forEach((x, i) => m.orbit(x, 25, 6, { size: 2, period: 2.0, phase: i * 1.9 }));
+  for (const [x, o] of [[79, 0], [93, 0.5], [107, 1.0]]) m.fire(x, 12, 'down', { speed: 400, interval: 1.3, offset: o, life: 1.6 });
+  set(79, 28, 'c'); set(93, 27, 'c');
+  // 3. a spike-lined star shaft up to the bridge
+  set(141, 31, 'S'); set(132, 28, 'S'); set(141, 25, 'S'); set(132, 22, 'S'); set(141, 19, 'S'); set(132, 16, 'S'); set(141, 13, 'S'); set(132, 10, 'S');
+  for (const y of [12, 13, 14, 18, 19, 20, 24, 25, 26]) set(133, y, '>');
+  for (const y of [15, 16, 17, 21, 22, 23, 27, 28, 29]) set(140, y, '<');
+  // 4. the bridge: saws pop through three gaps; a plain gap drops to a hidden walkway with white star 2
+  for (const [x, o] of [[160, 0], [178, 1.2], [214, 0.6]]) { clear(x, 11, x + 3, 12); m.saw(x + 2, 15, x + 2, 10, { period: 1.7, phase: o }); }
+  set(161, 6, 'c'); set(215, 6, 'c');
+  clear(196, 11, 199, 12); fill(196, 20, 249, 20); set(206, 19, '^'); set(207, 19, '^');
+  m.saw(212.5, 19.5, 240.5, 19.5, { size: 1, period: 2.4 }); set(228, 19, 'o'); set(201, 17, 'c');
+  // 5. off the end of the bridge into the chute; steer between the outcrops and use the star block at the bottom
+  for (const y of [24, 25]) set(256, y, '<');
+  for (let y = 28; y <= 31; y++) set(250, y, 'S');
+  set(252, 15, 'c');
+  // 6. molten pillars with geysers between them; white star 3 is on a one-tile perch beside a geyser
+  fill(258, 31, 335, 31, '^');
+  [[262, 29], [272, 27], [283, 29], [294, 26], [305, 28], [316, 26], [327, 29]].forEach(([x, y]) => fill(x, y, x + 3, 31));
+  for (const [x, o] of [[268, 0], [279, 0.5], [292, 0.6], [301, 1.0], [312, 0.3], [323, 0.8]]) { fill(x, 30, x, 31); m.geyser(x, 29, { offset: o }); }   // fire posts
+  fill(289, 29, 289, 31); set(289, 28, 'o'); 
+  set(300, 22, 'c');
+  // 7. the saw wave at full speed
+  set(348, 31, '^'); set(349, 31, '^');
+  for (let k = 0; k < 8; k++) m.saw(360 + 8 * k, 27, 360 + 8 * k, 31, { period: 1.4, phase: -k * 1.2 });
+  set(388, 27, 'c'); set(430, 31, '^'); set(431, 31, '^'); set(460, 27, 'c'); set(410, 28, 'c'); set(236, 7, 'c');
+  // 8. the finale: five bounces between the end wall and a pillar, up to the flag
+  set(519, 31, 'S'); set(519, 25, 'S'); set(519, 19, 'S'); set(509, 28, 'S'); set(509, 22, 'S');
+  set(490, 16, 'G');
+  return m.done();
+}
+
+const LEVELS = [
+  { name: { en: 'First run', ja: 'はじめの一歩' }, build: level1 },
+  { name: { en: 'Saw mill', ja: 'のこぎり工場' }, build: level2 },
+  { name: { en: 'Ascent', ja: '上へ上へ' }, build: level3 },
+  { name: { en: 'Furnace', ja: '溶鉱炉' }, build: level4 },
+  { name: { en: 'Plunge', ja: '急降下' }, build: level5 },
+  { name: { en: 'Gauntlet', ja: '最終関門' }, build: level6 },
+];
+const buildLevel = (i = 0) => LEVELS[i].build();
+if (typeof module !== 'undefined') module.exports = { LEVELS, buildLevel, makeMap };
+
+/* ---- src/art.js ---- */
+// ================= ART =================
+// Strict palette: black, white, yellow, red. Only the player leaves it (blue, heating to red with speed).
+const PAL = { k: '#000000', w: '#ffffff', y: '#ffd400', r: '#ff2e2e', blue: '#2f6bff' };
+const PX = 2;               // world units per screen pixel
+const BW = 512, BH = 288;   // low-res buffer: 32 x 18 tiles of 16 px
+const TP = T / PX;          // tile size in pixels (16)
+
+function mkCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+function sprite(w, h, fn) {
+  const c = mkCanvas(w, h), g = c.getContext('2d');
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const col = fn(x, y); if (col) { g.fillStyle = col; g.fillRect(x, y, 1, 1); } }
+  return c;
+}
+function fromRows(rows, map) { return sprite(rows[0].length, rows.length, (x, y) => map[rows[y][x]] || null); }
+function hollow(rows) { // keep only the outline pixels of a mask
+  const H = rows.length, W = rows[0].length, on = (x, y) => x >= 0 && y >= 0 && x < W && y < H && rows[y][x] === '#';
+  return rows.map((r, y) => [...r].map((c, x) => c === '#' && (!on(x - 1, y) || !on(x + 1, y) || !on(x, y - 1) || !on(x, y + 1)) ? '#' : '.').join(''));
+}
+const STAR13 = [
+  '......#......', '.....###.....', '.....###.....', '.....###.....', '#############', '#############', '.###########.',
+  '..#########..', '...#######...', '...#######...', '...#######...', '..###...###..', '..##.....##..'];
+const STAR9 = ['....#....', '....#....', '...###...', '#########', '.#######.', '..#####..', '..#####..', '..##.##..', '..#...#..'];
+const SPIKE = [
+  '................', '................', '................', '................', '................', '................', '................',
+  '...rr......rr...', '...rr......rr...', '..rrrr....rrrr..', '..rrrr....rrrr..', '.rrrrrr..rrrrrr.', '.rrrrrr..rrrrrr.',
+  'rrrrrrrrrrrrrrrr', 'rrrrrrrrrrrrrrrr', 'rrrrrrrrrrrrrrrr'];
+const FIRE = [
+  ['..rrrr..', '.rrrrrr.', 'rrryyrrr', 'rryyyyrr', 'rryyyyrr', 'rrryyrrr', '.rrrrrr.', '..rrrr..'],
+  ['...rr...', '.rrrrrr.', '.rryyrr.', 'rryyyyrr', 'rryyyyrr', '.rryyrr.', '.rrrrrr.', '...rr...']];
+const CURSOR = ['#...', '##..', '###.', '####', '###.', '##..', '#...'];
+
+function rotRows(rows, d) { // d: '^' base at the bottom, 'v' base at the top, '>' base on the left, '<' base on the right
+  const n = rows.length; const at = (x, y) => rows[y][x];
+  const out = [];
+  for (let y = 0; y < n; y++) { let s = ''; for (let x = 0; x < n; x++) s += d === '^' ? at(x, y) : d === 'v' ? at(x, n - 1 - y) : d === '>' ? at(y, n - 1 - x) : at(y, x); out.push(s); }
+  return out;
+}
+
+function buildSprites() {
+  const S = {};
+  const m = c => ({ '#': c });
+  S.gold = fromRows(STAR13, m(PAL.y)); S.goldK = fromRows(STAR13, m(PAL.k));
+  S.white = fromRows(STAR13, m(PAL.w));
+  S.icon = fromRows(STAR9, m(PAL.w)); S.iconEmpty = fromRows(hollow(STAR9), m(PAL.w));
+  S.spike = {}; for (const d of '^v<>') S.spike[d] = fromRows(rotRows(SPIKE, d), { r: PAL.r });
+  S.fire = FIRE.map(f => fromRows(f, { r: PAL.r, y: PAL.y }));
+  S.cursor = fromRows(CURSOR, m(PAL.y));
+  const LOCK = ['...#####...', '..##...##..', '..#.....#..', '..#.....#..', '###########', '###########', '#####.#####', '####...####', '#####.#####', '#####.#####', '###########'];
+  S.lock = fromRows(LOCK, m(PAL.w)); S.lockY = fromRows(LOCK, m(PAL.y));
+  // Clock: yellow ring and crown, white face, black hands; minute hand ticks round in 4 frames
+  const hand = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+  S.clock = hand.map(([hx, hy]) => sprite(13, 13, (x, y) => {
+    if ((y === 0 && x >= 5 && x <= 7) || (y === 1 && x === 6)) return PAL.y;
+    const d = Math.hypot(x - 6, y - 7);
+    if (d > 5.5) return null;
+    if (d > 4.1) return PAL.y;
+    if (x === 6 && y >= 5 && y <= 7) return PAL.k;
+    for (let i = 1; i <= 3; i++) if (x === 6 + hx * i && y === 7 + hy * i) return PAL.k;
+    return PAL.w;
+  }));
+  S.clockIcon = sprite(9, 9, (x, y) => {
+    const d = Math.hypot(x - 4, y - 4.5);
+    if (d > 4.3) return null; if (d > 3.1) return PAL.y;
+    if ((x === 4 && y >= 2 && y <= 4) || (y === 4 && x >= 4 && x <= 6)) return PAL.k;
+    return PAL.w;
+  });
+  // Saws: symmetric teeth; rotation is shown by cycling frames so pixels stay on the grid
+  const saw = (R, teeth, depth, phase) => sprite(R * 2, R * 2, (x, y) => {
+    const dx = x + 0.5 - R, dy = y + 0.5 - R, d = Math.hypot(dx, dy);
+    const t = ((((Math.atan2(dy, dx) + phase) / (2 * Math.PI)) * teeth) % 1 + 1) % 1, tri = 1 - Math.abs(t - 0.5) * 2;
+    if (d > R * (1 - depth) + R * depth * tri - 0.2) return null;
+    return d < R * 0.18 ? PAL.w : d < R * 0.4 ? PAL.k : PAL.r;
+  });
+  S.saw = {};
+  for (const [R, teeth, depth] of [[16, 10, 0.25], [8, 6, 0.3]]) S.saw[R] = [0, 1, 2, 3].map(i => saw(R, teeth, depth, i * (2 * Math.PI / teeth) / 4));
+  // Finish flag: checkered yellow and black, waving over two frames
+  S.flag = [0, 1].map(f => sprite(14, 10, (x, y) => {
+    const yy = y - (f && x > 6 ? 1 : 0);
+    if (yy < 0 || yy > 8) return null;
+    if (yy === 0 || yy === 8 || x === 0 || x === 13) return PAL.y;
+    return ((x >> 1) + (yy >> 1)) % 2 ? PAL.y : PAL.k;
+  }));
+  return S;
+}
+
+// ---------- 1-bit pixel text ----------
+// DotGothic16 is a Japanese pixel font. Glyphs are rasterized, then thresholded so text uses only palette colors.
+const Text = (() => {
+  const FONT = '"DotGothic16", "Noto Sans CJK JP", "Hiragino Kaku Gothic ProN", "Yu Gothic", monospace';
+  const cache = new Map(), off = {};
+  let scratch = null;
+  const font = s => `${s}px ${FONT}`;
+  function measure(str, size) {
+    if (!scratch) scratch = mkCanvas(4, 4).getContext('2d');
+    scratch.font = font(size); return scratch.measureText(str).width;
+  }
+  function rasterRaw(str, size, ox, oy) {
+    const w = Math.ceil(measure(str, size)) + 8, h = Math.ceil(size * 1.5) + 8;
+    const c = mkCanvas(w, h), g = c.getContext('2d', { willReadFrequently: true });
+    g.font = font(size); g.textBaseline = 'top'; g.fillStyle = '#fff'; g.fillText(str, 4 + ox, 4 + oy);
+    return { c, g, w, h };
+  }
+  function calibrate() {
+    for (const size of [16, 32, 48]) {
+      let best = [0, 0], score = Infinity;
+      for (const ox of [0, 0.25, 0.5, 0.75]) for (const oy of [0, 0.25, 0.5, 0.75]) {
+        const { g, w, h } = rasterRaw('Hクラ08', size, ox, oy), d = g.getImageData(0, 0, w, h).data;
+        let mid = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 40 && d[i] < 215) mid++;
+        if (mid < score) { score = mid; best = [ox, oy]; }
+      }
+      off[size] = best;
+    }
+  }
+  function raster(str, size, color) {
+    const key = size + '|' + color + '|' + str;
+    let e = cache.get(key);
+    if (e) return e;
+    if (!off[size]) calibrate();
+    const [ox, oy] = off[size] || [0, 0];
+    const { c, g, w, h } = rasterRaw(str, size, ox, oy);
+    const id = g.getImageData(0, 0, w, h), d = id.data;
+    const r = parseInt(color.slice(1, 3), 16), gg = parseInt(color.slice(3, 5), 16), b = parseInt(color.slice(5, 7), 16);
+    for (let i = 0; i < d.length; i += 4) { const on = d[i + 3] >= 120; d[i] = r; d[i + 1] = gg; d[i + 2] = b; d[i + 3] = on ? 255 : 0; }
+    g.putImageData(id, 0, 0);
+    e = { c, w: Math.round(measure(str, size)) };
+    if (cache.size > 400) cache.delete(cache.keys().next().value);
+    cache.set(key, e);
+    return e;
+  }
+  // align: 'left' | 'center' | 'right'. y is the top of the text line.
+  function draw(ctx, str, x, y, size, color, align = 'left') {
+    const e = raster(String(str), size, color);
+    const dx = align === 'center' ? Math.round(x - e.w / 2) : align === 'right' ? Math.round(x - e.w) : Math.round(x);
+    ctx.drawImage(e.c, dx - 4, Math.round(y) - 4);
+    return e.w;
+  }
+  function width(str, size) { return Math.round(measure(String(str), size)); }
+  function reset() { cache.clear(); for (const k in off) delete off[k]; }
+  return { draw, width, reset, FONT };
+})();
+
+/* ---- src/render.js ---- */
+// ================= RENDER =================
+function createRenderer(canvas, game) {
+  let L = game.L;
+  const S = buildSprites();
+  const buf = mkCanvas(BW, BH), b = buf.getContext('2d');
+  const out = canvas.getContext('2d');
+  const VWW = BW * PX, VWH = BH * PX;
+  const cam = { x: 0, y: 0, L: 0, T: 0 };
+  const fx = { parts: [], pops: [], trail: [], shake: 0, sq: { x: 1, y: 1 }, flash: 0, pulse: 0, msg: null, msgT: 0, t: 0 };
+  const demo = { x: 40, v: 130, dir: 1, trail: [], hitL: 0, hitR: 0 };
+  let hits = [];
+  const calm = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  b.imageSmoothingEnabled = false;
+
+  const pat = (w, h, fn) => b.createPattern(sprite(w, h, fn), 'repeat');
+  const hatch = pat(4, 4, (x, y) => (x + y) % 4 === 0 ? PAL.w : PAL.k);
+  const dimPat = pat(2, 2, (x, y) => (x + y) % 2 === 0 ? PAL.k : null);
+
+  // ---------- level, pre-rendered whenever the level changes ----------
+  function prerender() {
+    const W = L.W, H = L.H, INF = 999, d = new Int16Array(W * H);
+    for (let i = 0; i < W * H; i++) d[i] = L.solid[i] ? INF : 0;
+    const get = (x, y) => (y < 0 ? 0 : x < 0 || x >= W || y >= H ? INF : d[y * W + x]);
+    // Chebyshev distance to open space (two-pass chamfer); above the map counts as open sky
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = y * W + x; if (!d[i]) continue;
+      d[i] = Math.min(d[i], get(x - 1, y) + 1, get(x - 1, y - 1) + 1, get(x, y - 1) + 1, get(x + 1, y - 1) + 1);
+    }
+    for (let y = H - 1; y >= 0; y--) for (let x = W - 1; x >= 0; x--) {
+      const i = y * W + x; if (!d[i]) continue;
+      d[i] = Math.min(d[i], get(x + 1, y) + 1, get(x + 1, y + 1) + 1, get(x, y + 1) + 1, get(x - 1, y + 1) + 1);
+    }
+    const c = mkCanvas(W * TP, H * TP), g = c.getContext('2d');
+    // Depth reads through pattern density: white surface, dense hatch, then a sparse hatch deep inside
+    const hatchL = g.createPattern(sprite(4, 4, (a, e) => (a + e) % 4 === 0 ? PAL.w : PAL.k), 'repeat');
+    const hatchD = g.createPattern(sprite(8, 8, (a, e) => (a + e) % 8 === 0 ? PAL.w : PAL.k), 'repeat');
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = y * W + x; if (!L.solid[i]) continue;
+      g.fillStyle = L.goldAt.has(i) ? PAL.k : d[i] === 1 ? PAL.w : d[i] <= 3 ? hatchL : hatchD;
+      g.fillRect(x * TP, y * TP, TP, TP);
+    }
+    for (const sp of L.spikes) g.drawImage(S.spike[sp.d], sp.tx * TP, sp.ty * TP);
+    return c;
+  }
+  let level = prerender();
+  function setLevel() { L = game.L; level = prerender(); fx.parts = []; fx.pops = []; fx.trail = []; snapCamera(); }
+
+  // ---------- helpers ----------
+  const sx = wx => Math.round(wx / PX) - cam.L, sy = wy => Math.round(wy / PX) - cam.T;
+  const rect = (x, y, w, h, c) => { b.fillStyle = c; b.fillRect(x, y, w, h); };
+  const box = (x, y, w, h, border) => { x = Math.round(x); y = Math.round(y); w = Math.round(w); rect(x, y, w, h, PAL.k); if (border) { rect(x, y, w, 1, border); rect(x, y + h - 1, w, 1, border); rect(x, y, 1, h, border); rect(x + w - 1, y, 1, h, border); } };
+  const blink = (rate = 2) => Math.floor(fx.t * rate * 2) % 2 === 0;
+  function mix(c1, c2, t) {
+    const a = parseInt(c1.slice(1), 16), z = parseInt(c2.slice(1), 16), l = (p, q) => Math.round(p + (q - p) * t);
+    return '#' + [l(a >> 16, z >> 16), l((a >> 8) & 255, (z >> 8) & 255), l(a & 255, z & 255)].map(v => v.toString(16).padStart(2, '0')).join('');
+  }
+  const heat = v => mix(PAL.blue, PAL.r, Math.min(1, Math.abs(v) / CFG.maxSpeed) ** 1.6);
+  const rnd = (a, z) => a + Math.random() * (z - a);
+  function dither(x, y, w, h, col, phase) { b.fillStyle = col; for (let j = 0; j < h; j++) for (let i = (j + phase) & 1; i < w; i += 2) b.fillRect(x + i, y + j, 1, 1); }
+  function burst(x, y, n, col, sp = 220, o = {}) {
+    for (let i = 0; i < n; i++) {
+      const a = o.dir !== undefined ? o.dir + rnd(-o.spread, o.spread) : rnd(0, Math.PI * 2), v = rnd(sp * 0.3, sp);
+      fx.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rnd(0.25, 0.6) * (o.life || 1), col, g: o.g ?? 600, size: Math.random() < (o.big || 0.3) ? 2 : 1 });
+    }
+    if (fx.parts.length > 600) fx.parts.splice(0, fx.parts.length - 600);
+  }
+  const pop = (x, y, text, col) => fx.pops.push({ x, y, text, col, t: 0 });
+
+  function onEvent(e, str) {
+    switch (e.type) {
+      case 'jump': burst(e.x, e.y, 5, PAL.w, 120, { dir: -Math.PI / 2, spread: 1.2, g: 300 }); fx.sq = { x: 0.8, y: 1.22 }; break;
+      case 'land': burst(e.x, e.y, Math.min(10, e.vy / 70), PAL.w, 140, { dir: -Math.PI / 2, spread: 1.4, g: 400 }); fx.sq = { x: 1.3, y: 0.72 }; break;
+      case 'skid': if (Math.random() < 0.5) burst(e.x, e.y, 1, PAL.w, 90, { dir: -Math.PI / 2 - e.dir * 0.6, spread: 0.5, g: 300 }); break;
+      case 'wall': burst(e.x, e.y, 10, PAL.w, 160, { dir: e.side > 0 ? Math.PI : 0, spread: 1.2 }); fx.shake = Math.max(fx.shake, Math.min(5, e.speed / 200)); fx.sq = { x: 0.7, y: 1.2 }; break;
+      case 'bounce': burst(e.x, e.y, 16, PAL.y, 320, { dir: e.nx > 0 ? 0 : Math.PI, spread: 1.3, big: 0.6 }); fx.shake = Math.max(fx.shake, 2); fx.sq = { x: 1.3, y: 0.78 }; break;
+      case 'clock': burst(e.x, e.y, 16, PAL.y, 240, { g: 0 }); pop(e.x, e.y - 24, '+' + CFG.clockBonus, PAL.y); fx.flash = 1; break;
+      case 'white': burst(e.x, e.y, 22, PAL.w, 280, { g: 0, big: 0.5 }); pop(e.x, e.y - 24, str.whiteGot, PAL.w); break;
+      case 'die': burst(e.x, e.y, 28, heat(game.p.vx), 380, { big: 0.7 }); fx.shake = 6; if (e.cause === 'time') { fx.msg = 'outOfTime'; fx.msgT = 1.1; } break;
+      case 'win': for (const c of [PAL.y, PAL.w, PAL.y]) burst(e.x, e.y - 60, 14, c, 420, { big: 0.6 }); break;
+      case 'tick': fx.pulse = 1; break;
+      case 'respawn': snapCamera(); fx.trail = []; break;
+    }
+  }
+
+  // ---------- camera ----------
+  function clampCam() {
+    cam.x = Math.max(VWW / 2, Math.min(L.W * T - VWW / 2, cam.x));
+    cam.y = Math.max(VWH / 2 - 200, Math.min(L.H * T - VWH / 2, cam.y));
+    cam.L = Math.round((cam.x - VWW / 2) / PX); cam.T = Math.round((cam.y - VWH / 2) / PX);
+  }
+  function snapCamera() { const p = game.p; cam.x = p.x + p.w / 2 + 160; cam.y = p.y - 30; clampCam(); }
+  function followCamera(dt, alpha) {
+    const p = game.p;
+    if (game.state === 'dead') return clampCam();
+    const px = p.px + (p.x - p.px) * alpha + p.w / 2, py = p.py + (p.y - p.py) * alpha + p.h / 2;
+    const tx = px + Math.max(-300, Math.min(300, p.vx * 0.32)), ty = py - 30 + Math.max(-40, Math.min(110, p.vy * 0.12));
+    cam.x += (tx - cam.x) * (1 - Math.exp(-dt * 5)); cam.y += (ty - cam.y) * (1 - Math.exp(-dt * 6));
+    clampCam();
+  }
+
+  // ---------- world ----------
+  const DOTS = Array.from({ length: 40 }, (_, i) => [(i * 167 + 31) % BW, (i * 89 + (i * i) % 53) % BH]);
+  function drawDots(ox, oy) { b.fillStyle = PAL.w; for (const [x, y] of DOTS) b.fillRect(((x - ox) % BW + BW) % BW, ((y - oy) % BH + BH) % BH, 1, 1); }
+  const inView = (px, py, m = 40) => px > -m && px < BW + m && py > -m && py < BH + m;
+
+  function drawWorld(alpha) {
+    const ht = game.hprev + (game.htime - game.hprev) * alpha;
+    rect(0, 0, BW, BH, PAL.k);
+    drawDots(Math.round(cam.L * 0.25), Math.round(cam.T * 0.15));
+    const x0 = Math.max(0, cam.L), y0 = Math.max(0, cam.T), x1 = Math.min(level.width, cam.L + BW), y1 = Math.min(level.height, cam.T + BH);
+    if (x1 > x0 && y1 > y0) b.drawImage(level, x0, y0, x1 - x0, y1 - y0, x0 - cam.L, y0 - cam.T, x1 - x0, y1 - y0);
+    // saw tracks, dotted on the grid
+    b.fillStyle = PAL.w;
+    for (const s of L.saws) {
+      if (s.type === 'line') {
+        const n = Math.max(1, Math.round(Math.hypot(s.bx - s.ax, s.by - s.ay) / PX / 4));
+        for (let i = 0; i <= n; i++) { const x = sx(s.ax + (s.bx - s.ax) * i / n), y = sy(s.ay + (s.by - s.ay) * i / n); if (inView(x, y)) b.fillRect(x, y, 1, 1); }
+      } else {
+        const r = s.radius / PX, n = Math.round(2 * Math.PI * r / 5);
+        for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2, x = sx(s.cx) + Math.round(Math.cos(a) * r), y = sy(s.cy) + Math.round(Math.sin(a) * r); if (inView(x, y)) b.fillRect(x, y, 1, 1); }
+      }
+    }
+    // star blocks
+    for (const g of L.gold) {
+      const x = g.tx * TP - cam.L, y = g.ty * TP - cam.T; if (!inView(x, y)) continue;
+      if (game.goldHit[g.i] > 0.45) { rect(x, y, TP, TP, PAL.y); b.drawImage(S.goldK, x + 1, y + 1); } else b.drawImage(S.gold, x + 1, y + 1);
+    }
+    // launchers: the muzzle warms up yellow, then fires red
+    for (const e of L.emitters) {
+      const x = e.tx * TP - cam.L, y = e.ty * TP - cam.T; if (!inView(x, y)) continue;
+      const ph = game.htime < e.offset ? 0.5 : ((game.htime - e.offset) % e.interval) / e.interval;
+      const col = ph < 0.08 ? PAL.r : ph > 0.72 && Math.floor(game.htime * 16) % 2 ? PAL.y : PAL.k;
+      const mx = e.dx < 0 ? 0 : e.dx > 0 ? 10 : 5, my = e.dy < 0 ? 0 : e.dy > 0 ? 10 : 5;
+      rect(x + mx, y + my, 6, 6, col);
+    }
+    // goal flag
+    {
+      const x = L.goal.tx * TP - cam.L, base = Math.round(L.goal.y / PX) - cam.T, top = base - 44;
+      if (inView(x, top, 60)) {
+        rect(x + 7, top, 2, 44, PAL.w); rect(x + 6, top - 3, 4, 3, PAL.y);
+        b.drawImage(S.flag[Math.floor(fx.t * 3) % 2], x + 9, top + 1);
+      }
+    }
+    // clocks and white stars
+    for (let i = 0; i < L.clocks.length; i++) {
+      const c = L.clocks[i]; if (game.clockGot[i]) continue; const x = sx(c.x), y = sy(c.y) + Math.round(Math.sin(fx.t * 3 + c.x) * 1.4);
+      if (inView(x, y)) b.drawImage(S.clock[Math.floor(fx.t * 2) % 4], x - 6, y - 7);
+    }
+    for (let i = 0; i < L.whites.length; i++) {
+      const w = L.whites[i]; if (game.whiteGot[i]) continue; const x = sx(w.x), y = sy(w.y) + Math.round(Math.sin(fx.t * 2.4 + w.x) * 1.4);
+      if (!inView(x, y)) continue;
+      b.drawImage(S.white, x - 6, y - 6);
+      const k = Math.floor(fx.t * 3 + w.x) % 4;
+      if (k < 2) { const [dx, dy] = k ? [8, -7] : [-9, 5]; rect(x + dx, y + dy - 1, 1, 3, PAL.w); rect(x + dx - 1, y + dy, 3, 1, PAL.w); }
+    }
+    // saws
+    for (const s of L.saws) {
+      const q = sawPos(s, ht), R = s.r / PX, x = sx(q.x), y = sy(q.y);
+      if (inView(x, y)) b.drawImage(S.saw[R][Math.floor(fx.t * 18) % 4], x - R, y - R);
+    }
+    // fireballs
+    for (const f of game.fireballs) {
+      const x = sx(f.x), y = sy(f.y); if (!inView(x, y)) continue;
+      if (Math.random() < 0.5) fx.parts.push({ x: f.x + rnd(-5, 5), y: f.y + rnd(-5, 5), vx: -f.vx * 0.15, vy: -f.vy * 0.15 - 40, life: 0.22, col: Math.random() < 0.5 ? PAL.r : PAL.y, g: -80, size: 1 });
+      b.drawImage(S.fire[Math.floor(fx.t * 12) % 2], x - 4, y - 4);
+    }
+    drawPlayer(alpha);
+    for (const p of fx.parts) { if (p.life < 0.08 && blink(8)) continue; rect(sx(p.x), sy(p.y), p.size, p.size, p.col); }
+    for (const q of fx.pops) { if (q.t > 0.7 && blink(6)) continue; Text.draw(b, q.text, sx(q.x), sy(q.y) - Math.round(q.t * 20), 16, q.col, 'center'); }
+    if (window.DEBUG) drawDebug(ht);
+  }
+
+  function drawBody(x, y, col, face, sqx = 1, sqy = 1) {
+    const w = Math.max(7, Math.round(11 * sqx)), h = Math.max(9, Math.round(14 * sqy)), bx = x + Math.round((11 - w) / 2), by = y + 14 - h;
+    rect(bx + 1, by, w - 2, h, col); rect(bx, by + 1, w, h - 2, col);
+    const ey = by + Math.max(2, Math.round(h * 0.24)), e1 = face > 0 ? bx + w - 7 : bx + 2, e2 = e1 + 3, pu = face > 0 ? 1 : 0;
+    for (const ex of [e1, e2]) { rect(ex, ey, 2, 3, PAL.w); rect(ex + pu, ey + 1, 1, 2, PAL.k); }
+  }
+  function drawPlayer(alpha) {
+    const p = game.p; if (game.state === 'dead') return;
+    const x = sx(p.px + (p.x - p.px) * alpha), y = sy(p.py + (p.y - p.py) * alpha), col = heat(p.vx);
+    fx.trail.forEach((a, i) => dither(sx(a.x), sy(a.y), 11, 14, a.col, i & 1));
+    if (Math.abs(p.vx) > CFG.maxSpeed * 0.8) {
+      const back = p.vx > 0 ? x - 4 : x + 15, dir = p.vx > 0 ? -1 : 1;
+      for (const r of [3, 7, 11]) { const len = 5 + Math.floor(Math.random() * 10); rect(dir < 0 ? back - len : back, y + r, len, 1, PAL.w); }
+    }
+    drawBody(x, y, col, p.face || 1, fx.sq.x, fx.sq.y);
+  }
+  function drawDebug(ht) {
+    const p = game.p, o = (x, y, w, h, c) => { const X = sx(x), Y = sy(y), W = Math.max(1, Math.round(w / PX)), H = Math.max(1, Math.round(h / PX)); rect(X, Y, W, 1, c); rect(X, Y + H - 1, W, 1, c); rect(X, Y, 1, H, c); rect(X + W - 1, Y, 1, H, c); };
+    o(p.x, p.y, p.w, p.h, PAL.y); o(p.x + 3, p.y + 4, p.w - 6, p.h - 6, PAL.r);
+    for (const sp of L.spikes) o(sp.hb.x, sp.hb.y, sp.hb.w, sp.hb.h, PAL.y);
+    for (const s of L.saws) { const q = sawPos(s, ht), r = s.r - 4; o(q.x - r, q.y - r, r * 2, r * 2, PAL.y); }
+    o(L.goal.box.x, L.goal.box.y, L.goal.box.w, L.goal.box.h, PAL.y);
+  }
+
+  // ---------- HUD ----------
+  function drawTimer() {
+    const t = game.time, low = t < 3 && game.state === 'playing', txt = t.toFixed(2);
+    const dw = Text.width('0', 32), pw = Math.max(6, Math.round(dw * 0.55));
+    let w = 0; for (const ch of txt) w += ch === '.' ? pw : dw;
+    const bx = 256 - Math.round(w / 2) - 6, bw = w + 12;
+    let bg = PAL.k, fg = low ? PAL.r : PAL.w;
+    if (fx.flash > 0.5) { bg = PAL.y; fg = PAL.k; } else if (fx.pulse > 0.6) { bg = PAL.r; fg = PAL.k; }
+    rect(bx, 3, bw, 34, bg);
+    let x = bx + 6; for (const ch of txt) { const a = ch === '.' ? pw : dw; Text.draw(b, ch, x + a / 2, 4, 32, fg, 'center'); x += a; }
+  }
+  function drawHUD(str, ui) {
+    const got = game.clockGot.reduce((n, v) => n + v, 0), ctxt = got + '/' + L.clocks.length;
+    box(4, 4, 100 + Text.width(ctxt, 16), 20);
+    Text.draw(b, String(ui.level + 1), 14, 6, 16, PAL.y, 'center'); rect(23, 7, 1, 14, PAL.w);
+    for (let i = 0; i < 3; i++) b.drawImage(game.whiteGot[i] ? S.icon : S.iconEmpty, 29 + i * 13, 9);
+    b.drawImage(S.clockIcon, 70, 9);
+    Text.draw(b, ctxt, 83, 6, 16, PAL.y);
+    drawTimer();
+    const att = str.attempt(game.attempts), aw = Text.width(att, 16), w = Math.max(70, aw + 10);
+    box(BW - 4 - w, 4, w, 36);
+    const sp = Math.min(1, Math.abs(game.p.vx) / CFG.maxSpeed), segs = Math.round(sp * 10), col = heat(game.p.vx);
+    const bx0 = BW - 4 - w + Math.round((w - 59) / 2);
+    for (let i = 0; i < 10; i++) {
+      const x = bx0 + i * 6, y = 9;
+      if (i < segs) rect(x, y, 5, 7, col); else { rect(x, y, 5, 1, PAL.w); rect(x, y + 6, 5, 1, PAL.w); rect(x, y, 1, 7, PAL.w); rect(x + 4, y, 1, 7, PAL.w); }
+    }
+    Text.draw(b, att, BW - 4 - w / 2, 20, 16, PAL.w, 'center');
+    if (fx.msgT > 0 && fx.msg) { const m = str[fx.msg], mw = Text.width(m, 32) + 16; box(256 - mw / 2, 120, mw, 40); Text.draw(b, m, 256, 124, 32, PAL.r, 'center'); }
+  }
+  function drawReadyHint(str) {
+    if (!blink(1.2)) return;
+    const p = game.p, x = sx(p.x + p.w / 2), y = sy(p.y) - 26, m = str.moveToStart, w = Text.width(m, 16) + 12;
+    const bx = Math.max(4, Math.min(BW - 4 - w, Math.round(x - w / 2)));
+    box(bx, y, w, 20, PAL.w); Text.draw(b, m, bx + w / 2, y + 2, 16, PAL.w, 'center');
+  }
+
+  // ---------- menus and screens ----------
+  function dim() { b.fillStyle = dimPat; b.fillRect(0, 0, BW, BH); }
+  function triangle(x, y, dir, col) { x = Math.round(x); for (let i = 0; i < 4; i++) rect(dir > 0 ? x + i : x + 3 - i, y + i, 1, 7 - i * 2, col); }
+  function menu(items, sel, x, y, lh, align = 'center') {
+    items.forEach((it, i) => {
+      const on = i === sel, col = on ? PAL.y : PAL.w, tw = Text.width(it.label, 16);
+      const lx = align === 'center' ? Math.round(x - tw / 2) : x, ly = y + i * lh;
+      if (on) b.drawImage(S.cursor, lx - 12, ly + 4);
+      Text.draw(b, it.label, lx, ly, 16, col);
+      if (it.value !== undefined) {
+        const vw = Text.width(it.value, 16);
+        Text.draw(b, it.value, it.vx, ly, 16, col, 'center');
+        if (on) { triangle(it.vx - vw / 2 - 12, ly + 5, -1, col); triangle(it.vx + vw / 2 + 8, ly + 5, 1, col); }
+      }
+      const hx = lx - 14, hr = it.value !== undefined ? it.vx + 90 : lx + tw + 6;
+      hits.push({ x: hx, y: ly - 3, w: hr - hx, h: lh, i });
+    });
+  }
+  function groundStrip() {
+    rect(0, 256, BW, TP, PAL.w);
+    b.fillStyle = hatch; b.fillRect(0, 272, BW, 16);
+    for (const [x, hit] of [[0, demo.hitL], [BW - TP, demo.hitR]]) {
+      if (hit > 0.45) { rect(x, 240, TP, TP, PAL.y); b.drawImage(S.goldK, x + 1, 241); } else { rect(x, 240, TP, TP, PAL.k); b.drawImage(S.gold, x + 1, 241); }
+    }
+  }
+  function updateDemo(dt) {
+    const max = CFG.maxSpeed / PX;
+    demo.v = Math.min(max, demo.v + (demo.v < 130 ? 750 : 140) * dt);
+    demo.x += demo.dir * demo.v * dt;
+    if (demo.x > BW - TP - 11) { demo.x = BW - TP - 11; demo.dir = -1; demo.hitR = 1; }
+    if (demo.x < TP) { demo.x = TP; demo.dir = 1; demo.hitL = 1; }
+    demo.hitL = Math.max(0, demo.hitL - dt * 3); demo.hitR = Math.max(0, demo.hitR - dt * 3);
+    if (demo.v > max * 0.55 && Math.random() < 0.6) demo.trail.push({ x: Math.round(demo.x), col: heat(demo.v * PX), life: 0.3 });
+    for (const a of demo.trail) a.life -= dt * 3; demo.trail = demo.trail.filter(a => a.life > 0);
+  }
+  function drawDemoPlayer() {
+    demo.trail.forEach((a, i) => dither(a.x, 242, 11, 14, a.col, i & 1));
+    drawBody(Math.round(demo.x), 242, heat(demo.v * PX), demo.dir);
+  }
+  function logo(ui) {
+    const ja = ui.lang === 'ja', big = ja ? 'クラッシュフォーマー' : 'CRASHFORMER', size = ja ? 32 : 48, y = ja ? 54 : 44;
+    Text.draw(b, big, 258, y + 2, size, PAL.r, 'center'); Text.draw(b, big, 256, y, size, PAL.w, 'center');
+    Text.draw(b, ja ? 'CRASHFORMER' : 'クラッシュフォーマー', 256, 104, 16, PAL.y, 'center');
+  }
+  function footer(ui, hint) {
+    if (!ui.focused) { if (blink(1)) Text.draw(b, ui.str.clickToPlay, 256, 214, 16, PAL.y, 'center'); return; }
+    Text.draw(b, hint, 256, 214, 16, PAL.w, 'center');
+  }
+  function titleScreen(ui) {
+    rect(0, 0, BW, BH, PAL.k); drawDots(Math.round(fx.t * 6), 0);
+    groundStrip(); drawDemoPlayer(); logo(ui); devTag(ui);
+    menu(ui.items, ui.sel, 256, 140, 24);
+    footer(ui, ui.str.hintTitle);
+  }
+  function optionsScreen(ui) {
+    rect(0, 0, BW, BH, PAL.k); drawDots(Math.round(fx.t * 6), 0);
+    groundStrip(); drawDemoPlayer();
+    Text.draw(b, ui.str.options, 258, 42, 32, PAL.r, 'center'); Text.draw(b, ui.str.options, 256, 40, 32, PAL.w, 'center');
+    menu(ui.items, ui.sel, 150, 96, 26, 'left');
+    footer(ui, ui.notice || ui.str.hintOptions);
+  }
+  function devTag(ui) { if (ui.dev) { box(6, 6, 34, 20, PAL.r); Text.draw(b, 'DEV', 23, 8, 16, PAL.r, 'center'); } }
+  function selectScreen(ui) {
+    rect(0, 0, BW, BH, PAL.k); drawDots(Math.round(fx.t * 6), 0);
+    groundStrip(); drawDemoPlayer(); devTag(ui);
+    const s = ui.str;
+    Text.draw(b, s.levelSelect, 258, 26, 32, PAL.r, 'center'); Text.draw(b, s.levelSelect, 256, 24, 32, PAL.w, 'center');
+    const total = ui.progress.reduce((n, p) => n + (p.whites || 0), 0), tt = total + '/' + ui.progress.length * 3;
+    b.drawImage(S.icon, BW - 22 - Text.width(tt, 16), 13); Text.draw(b, tt, BW - 8, 10, 16, PAL.w, 'right');
+    ui.items.forEach((it, i) => {
+      const x = 72 + i * 64, y = 78, on = i === ui.sel, p = ui.progress[i];
+      const col = on ? PAL.y : PAL.w;
+      if (it.locked) {
+        for (let k = 0; k < 48; k += 2) { rect(x + k, y, 1, 1, col); rect(x + k, y + 47, 1, 1, col); rect(x, y + k, 1, 1, col); rect(x + 47, y + k, 1, 1, col); }
+        b.drawImage(on ? S.lockY : S.lock, x + 18, y + 18);
+      } else if (p.cleared) {
+        rect(x, y, 48, 48, col); Text.draw(b, String(i + 1), x + 24, y + 8, 32, PAL.k, 'center');
+      } else {
+        box(x, y, 48, 48, col); if (on) box(x + 1, y + 1, 46, 46, col);
+        Text.draw(b, String(i + 1), x + 24, y + 8, 32, col, 'center');
+      }
+      if (!it.locked) {
+        for (let k = 0; k < 3; k++) b.drawImage(k < (p.whites || 0) ? S.icon : S.iconEmpty, x + 6 + k * 13, y + 54);
+        Text.draw(b, p.best ? p.best.toFixed(2) : '--', x + 24, y + 66, 16, PAL.w, 'center');
+      }
+      hits.push({ x, y, w: 48, h: 86, i });
+    });
+    const it = ui.items[ui.sel];
+    if (it) {
+      if (it.locked) Text.draw(b, s.lockedHint(ui.sel), 256, 178, 16, PAL.r, 'center');
+      else Text.draw(b, s.level(ui.sel + 1) + '　' + it.label, 256, 178, 16, PAL.y, 'center');
+    }
+    footer(ui, ui.notice || s.hintSelect);
+  }
+  function panel(w, h, y) { const x = Math.round(256 - w / 2); box(x, y, w, h, PAL.w); return x; }
+  function introCard(ui) {
+    const s = ui.str, lines = ui.level === 0 ? s.intro : [], head = s.level(ui.level + 1) + '　' + ui.levelName;
+    const w = Math.max(Text.width(head, 16), Text.width(s.moveToStart, 16), ...lines.map(l => Text.width(l, 16))) + 32, h = 52 + lines.length * 19, y = lines.length ? 46 : 96;
+    const x = panel(w, h, y);
+    Text.draw(b, head, 256, y + 8, 16, PAL.y, 'center');
+    lines.forEach((l, i) => Text.draw(b, l, x + 16, y + 30 + i * 19, 16, PAL.w));
+    if (blink(1.2)) Text.draw(b, s.moveToStart, 256, y + h - 22, 16, PAL.y, 'center');
+  }
+  function pauseScreen(ui) {
+    dim();
+    const h = 56 + ui.items.length * 24 + (ui.focused ? 0 : 22), y = Math.round(144 - h / 2);
+    panel(220, h, y);
+    Text.draw(b, ui.str.paused, 256, y + 10, 16, PAL.y, 'center');
+    menu(ui.items, ui.sel, 256, y + 38, 24);
+    if (!ui.focused && blink(1)) Text.draw(b, ui.str.clickToPlay, 256, y + h - 24, 16, PAL.y, 'center');
+  }
+  function winScreen(ui) {
+    dim();
+    const s = ui.str, r = ui.result, w = 340, h = 222, y = 33, x = panel(w, h, y);
+    Text.draw(b, s.clear, 256, y + 8, 32, PAL.y, 'center');
+    const rows = [[s.time, s.sec(r.elapsed)], [s.timeLeft, s.sec(r.left)], [s.whiteStars, null], [s.clocks, r.clocks + '/' + L.clocks.length], [s.attempts, String(r.attempts)]];
+    rows.forEach(([k, v], i) => {
+      const ly = y + 50 + i * 20;
+      Text.draw(b, k, x + 20, ly, 16, PAL.w);
+      if (v !== null) Text.draw(b, v, x + w - 20, ly, 16, PAL.w, 'right');
+      else for (let j = 0; j < 3; j++) b.drawImage(j < r.whites ? S.icon : S.iconEmpty, x + w - 29 - (2 - j) * 13, ly + 4);
+    });
+    const bestLine = ui.newBest ? s.newBest : s.best + '  ' + s.sec(ui.best);
+    if (!ui.newBest || blink(2)) Text.draw(b, bestLine, 256, y + 154, 16, PAL.y, 'center');
+    const gap = ui.items.length === 3 ? 100 : 64, cx = ui.items.map((_, i) => 256 + (i - (ui.items.length - 1) / 2) * gap);
+    ui.items.forEach((it, i) => {
+      const on = i === ui.sel, tw = Text.width(it.label, 16), lx = Math.round(cx[i] - tw / 2), ly = y + h - 32;
+      if (on) b.drawImage(S.cursor, lx - 12, ly + 4);
+      Text.draw(b, it.label, lx, ly, 16, on ? PAL.y : PAL.w);
+      hits.push({ x: lx - 14, y: ly - 3, w: tw + 20, h: 22, i });
+    });
+  }
+
+  // ---------- frame ----------
+  function update(dt) {
+    fx.t += dt;
+    const p = game.p;
+    for (const q of fx.parts) { q.vy += q.g * dt; q.x += q.vx * dt; q.y += q.vy * dt; q.life -= dt; }
+    fx.parts = fx.parts.filter(q => q.life > 0);
+    for (const q of fx.pops) q.t += dt; fx.pops = fx.pops.filter(q => q.t < 1);
+    for (const a of fx.trail) a.life -= dt * 3; fx.trail = fx.trail.filter(a => a.life > 0);
+    if (Math.abs(p.vx) > 520 && game.state === 'playing' && Math.random() < 0.6) fx.trail.push({ x: p.x, y: p.y, col: heat(p.vx), life: 0.3 });
+    fx.sq.x += (1 - fx.sq.x) * Math.min(1, dt * 12); fx.sq.y += (1 - fx.sq.y) * Math.min(1, dt * 12);
+    fx.shake = Math.max(0, fx.shake - dt * 20); fx.flash = Math.max(0, fx.flash - dt * 2.5); fx.pulse = Math.max(0, fx.pulse - dt * 3); fx.msgT -= dt;
+  }
+  function present() {
+    out.imageSmoothingEnabled = false;
+    out.drawImage(buf, 0, 0, canvas.width, canvas.height);
+  }
+  function frame(dt, alpha, ui) {
+    update(dt); hits = [];
+    if (ui.scene === 'title' || ui.scene === 'options' || ui.scene === 'select') {
+      updateDemo(dt);
+      ({ title: titleScreen, options: optionsScreen, select: selectScreen })[ui.scene](ui);
+    } else {
+      followCamera(dt, alpha);
+      const k = calm ? 0 : fx.shake * 2, shx = Math.round((Math.random() - 0.5) * k), shy = Math.round((Math.random() - 0.5) * k);
+      cam.L += shx; cam.T += shy;
+      drawWorld(alpha);
+      cam.L -= shx; cam.T -= shy;
+      drawHUD(ui.str, ui);
+      if (ui.overlay === 'pause') pauseScreen(ui);
+      else if (ui.overlay === 'win') winScreen(ui);
+      else if (game.state === 'ready') { if (ui.showIntro) introCard(ui); else drawReadyHint(ui.str); }
+    }
+    present();
+    return hits;
+  }
+  function resetDemo() { demo.x = 40; demo.v = 130; demo.dir = 1; demo.trail = []; }
+  snapCamera();
+  return { frame, onEvent, snapCamera, resetDemo, setLevel, clearFx() { fx.parts = []; fx.pops = []; fx.trail = []; fx.msgT = 0; fx.flash = 0; fx.pulse = 0; } };
+}
+
+/* ---- src/main.js ---- */
+// ================= MAIN =================
+const STR = {
+  en: {
+    langName: 'English', start: 'Start', options: 'Options', language: 'Language', sound: 'Sound', on: 'On', off: 'Off', back: 'Back',
+    hintTitle: '↑↓ choose   Enter select', hintOptions: '↑↓ choose   ←→ change   Esc back', clickToPlay: 'Click to play',
+    level: n => 'Level ' + n, levelSelect: 'Level select', next: 'Next', hintSelect: '←→ choose   Enter play   Esc back',
+    lockedHint: i => 'Clear level ' + i + ' to unlock', clearData: 'Clear save data', clearConfirm: 'Press again to clear', dataCleared: 'Save data cleared',
+    intro: ['Reach the flag before time runs out.', 'Keep moving one way to build speed.', 'Walls stop you. Gold stars bounce you back.', 'Clocks add 3 seconds.', 'Three white stars are hidden off the path.'],
+    moveToStart: 'Move to start the clock', outOfTime: 'Out of time', attempt: n => 'Attempt ' + n,
+    paused: 'Paused', resume: 'Resume', restart: 'Restart', toTitle: 'Title',
+    clear: 'Clear!', time: 'Time', timeLeft: 'Time left', whiteStars: 'White stars', clocks: 'Clocks', attempts: 'Attempts',
+    best: 'Best', newBest: 'New best!', retry: 'Retry', sec: v => v.toFixed(2) + ' s', whiteGot: 'White star!',
+    legend: [['Move', ['A', 'D', '←', '→']], ['Jump', ['Space', 'W', '↑']], ['Restart', ['R']], ['Pause', ['Esc']], ['Sound', ['M']]],
+    aria: 'Crashformer. Use the arrow keys or W A S D and Enter in menus. In the level, move with A and D or the arrow keys and jump with Space, W or Up.',
+  },
+  ja: {
+    langName: '日本語', start: 'スタート', options: 'オプション', language: '言語', sound: 'サウンド', on: 'オン', off: 'オフ', back: 'もどる',
+    hintTitle: '↑↓ 選択　Enter 決定', hintOptions: '↑↓ 選択　←→ 変更　Esc もどる', clickToPlay: 'クリックしてプレイ',
+    level: n => 'ステージ ' + n, levelSelect: 'ステージ選択', next: '次へ', hintSelect: '←→ 選択　Enter 決定　Esc もどる',
+    lockedHint: i => 'ステージ' + i + 'をクリアすると解放', clearData: 'セーブデータ消去', clearConfirm: 'もう一度押すと消去', dataCleared: '消去しました',
+    intro: ['時間切れになる前にゴールへ。', '同じ方向に進み続けると加速する。', '壁にぶつかると止まる。金の星ではね返る。', '時計を取ると3秒増える。', '白い星が3つかくれている。'],
+    moveToStart: '動くとタイマースタート', outOfTime: '時間切れ！', attempt: n => n + '回目',
+    paused: 'ポーズ', resume: 'つづける', restart: 'やりなおす', toTitle: 'タイトルへ',
+    clear: 'クリア！', time: 'タイム', timeLeft: '残り時間', whiteStars: '白い星', clocks: '時計', attempts: '挑戦回数',
+    best: 'ベスト', newBest: '新記録！', retry: 'もう一度', sec: v => v.toFixed(2) + '秒', whiteGot: '白い星ゲット！',
+    legend: [['移動', ['A', 'D', '←', '→']], ['ジャンプ', ['Space', 'W', '↑']], ['リスタート', ['R']], ['ポーズ', ['Esc']], ['サウンド', ['M']]],
+    aria: 'クラッシュフォーマー。メニューは矢印キーかWASDとEnterで操作。ステージではAとDか矢印キーで移動、Space・W・↑でジャンプ。',
+  },
+};
+
+(() => {
+  const canvas = document.getElementById('game'), stage = document.getElementById('stage'), legend = document.getElementById('legend'), live = document.getElementById('live');
+  const game = new Game(parseLevel(buildLevel(0)));
+  const R = createRenderer(canvas, game);
+  const STORE = 'crashformer-v1';
+  const load = () => { try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) { return {}; } };
+  const save = d => { try { localStorage.setItem(STORE, JSON.stringify(d)); } catch (e) { /* storage unavailable */ } };
+  const saved = load();
+  // Per-level progress. Saves from 0.2 only knew level 1, so carry its best time over.
+  if (!Array.isArray(saved.levels)) {
+    saved.levels = [];
+    if (saved.best) { saved.levels[0] = { cleared: true, best: saved.best, whites: saved.whites || 0 }; saved.played = true; }
+    delete saved.best; delete saved.whites; save(saved);
+  }
+  const progress = i => saved.levels[i] || (saved.levels[i] = { cleared: false, best: 0, whites: 0 });
+  // Dev mode (#dev on the published link, ?dev on a local copy) unlocks every level
+  const devFlag = () => /(^|[?&#])dev($|[&#])/.test(location.search + location.hash);
+  let dev = devFlag();
+  window.addEventListener('hashchange', () => { dev = devFlag(); });
+  const unlocked = i => dev || i === 0 || progress(i - 1).cleared;
+  let lang = saved.lang === 'en' ? 'en' : 'ja';
+  let scene = 'title', overlay = null, sel = 0, showIntro = false, newBest = false, winDelay = -1, hits = [], cur = 0, confirmClear = false, notice = '', noticeT = 0;
+  window.DEBUG = false;
+  const str = () => STR[lang];
+
+  // ---------- sound ----------
+  const Sfx = (() => {
+    let ac = null, out = null, muted = !!saved.muted;
+    function init() {
+      if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+      try { ac = new (window.AudioContext || window.webkitAudioContext)(); out = ac.createGain(); out.gain.value = 0.16; out.connect(ac.destination); } catch (e) { ac = null; }
+    }
+    function tone(f, d, type = 'square', v = 0.4, slide = 1, delay = 0) {
+      if (!ac || muted) return;
+      const t0 = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+      o.type = type; o.frequency.setValueAtTime(f, t0);
+      if (slide !== 1) o.frequency.exponentialRampToValueAtTime(Math.max(40, f * slide), t0 + d);
+      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(v, t0 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+      o.connect(g); g.connect(out); o.start(t0); o.stop(t0 + d + 0.03);
+    }
+    function noise(d, v, freq) {
+      if (!ac || muted) return;
+      const b = ac.createBuffer(1, Math.floor(ac.sampleRate * d), ac.sampleRate), ch = b.getChannelData(0);
+      for (let i = 0; i < ch.length; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / ch.length);
+      const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+      src.buffer = b; f.type = 'lowpass'; f.frequency.value = freq; g.gain.value = v;
+      src.connect(f); f.connect(g); g.connect(out); src.start();
+    }
+    const play = {
+      jump: () => tone(380, 0.12, 'square', 0.22, 1.9),
+      land: () => noise(0.06, 0.25, 700),
+      wall: () => { noise(0.14, 0.5, 450); tone(110, 0.14, 'sine', 0.5, 0.5); },
+      bounce: e => { tone(520 + e.speed * 0.4, 0.2, 'triangle', 0.45, 1.8); tone(1100, 0.12, 'sine', 0.2, 1.4, 0.04); },
+      clock: () => { tone(880, 0.09, 'triangle', 0.4); tone(1320, 0.16, 'triangle', 0.4, 1, 0.07); },
+      white: () => [784, 988, 1175, 1568].forEach((f, i) => tone(f, 0.16, 'sine', 0.35, 1, i * 0.06)),
+      die: () => { noise(0.3, 0.5, 1200); tone(320, 0.35, 'sawtooth', 0.25, 0.3); },
+      win: () => [523, 659, 784, 1047, 1319].forEach((f, i) => tone(f, 0.22, 'triangle', 0.35, 1, i * 0.08)),
+      tick: () => tone(1250, 0.05, 'square', 0.18),
+      start: () => tone(660, 0.08, 'triangle', 0.3, 1.4),
+      move: () => tone(520, 0.05, 'square', 0.15),
+      locked: () => tone(160, 0.12, 'square', 0.2, 0.8),
+      select: () => { tone(660, 0.06, 'square', 0.2); tone(990, 0.08, 'square', 0.2, 1, 0.05); },
+    };
+    return { init, play: (t, e) => play[t] && play[t](e), toggle() { muted = !muted; return muted; }, get muted() { return muted; } };
+  })();
+
+  // ---------- language ----------
+  const ALLTEXT = Object.values(STR).map(s => Object.values(s).flat(3).filter(v => typeof v === 'string').join('')).join('') + LEVELS.map(l => l.name.en + l.name.ja).join('') + 'クラッシュフォーマーCRASHFORMERステージをクリアすると解放0123456789./+!回目秒DEV';
+  function loadFonts() {
+    if (!document.fonts || !document.fonts.load) return;
+    Promise.all([16, 32, 48].map(sz => document.fonts.load(`${sz}px "DotGothic16"`, ALLTEXT))).then(() => Text.reset()).catch(() => {});
+    document.fonts.ready.then(() => Text.reset()).catch(() => {});
+    document.fonts.addEventListener && document.fonts.addEventListener('loadingdone', () => Text.reset());
+  }
+  function applyLang() {
+    const s = str();
+    document.documentElement.lang = lang;
+    canvas.setAttribute('aria-label', s.aria);
+    legend.replaceChildren(...s.legend.map(([label, keys]) => {
+      const span = document.createElement('span'); span.className = 'item';
+      span.append(label + ' ');
+      keys.forEach(k => { const kb = document.createElement('kbd'); kb.textContent = k; span.append(kb, ' '); });
+      return span;
+    }));
+  }
+  function setLang(l) { lang = l; saved.lang = l; save(saved); applyLang(); announce(); }
+
+  // ---------- scenes and menus ----------
+  function items() {
+    const s = str();
+    if (scene === 'title') return [{ id: 'start', label: s.start }, { id: 'options', label: s.options }];
+    if (scene === 'options') return [
+      { id: 'lang', label: s.language, value: s.langName, vx: 330 },
+      { id: 'sound', label: s.sound, value: Sfx.muted ? s.off : s.on, vx: 330 },
+      { id: 'clear', label: confirmClear ? s.clearConfirm : s.clearData },
+      { id: 'back', label: s.back }];
+    if (scene === 'select') return LEVELS.map((l, i) => ({ id: 'play', label: l.name[lang], locked: !unlocked(i) }));
+    if (overlay === 'pause') return [{ id: 'resume', label: s.resume }, { id: 'restart', label: s.restart }, { id: 'levels', label: s.levelSelect }];
+    if (overlay === 'win') return (cur < LEVELS.length - 1 ? [{ id: 'next', label: s.next }] : []).concat([{ id: 'retry', label: s.retry }, { id: 'levels', label: s.levelSelect }]);
+    return [];
+  }
+  const inMenu = () => scene !== 'game' || overlay === 'pause' || overlay === 'win';
+  function announce() { const it = items()[sel]; live.textContent = it ? it.label + (it.value ? ' ' + it.value : '') : ''; }
+  function select(i) { if (i !== sel) { sel = i; confirmClear = false; Sfx.play('move'); announce(); } }
+  function go(next) { const from = scene; scene = next; overlay = null; clearKeys(); confirmClear = false; if (next !== 'game' && from === 'game') R.resetDemo(); announce(); }
+  function startLevel(i) {
+    cur = i; saved.played = true; save(saved);
+    game.load(parseLevel(buildLevel(i))); R.setLevel(); R.clearFx();
+    go('game'); showIntro = true; newBest = false; winDelay = -1;
+  }
+  function openSelect() {
+    go('select');
+    let i = 0; while (i < LEVELS.length - 1 && progress(i).cleared && unlocked(i + 1)) i++;
+    sel = scene === 'select' && cur && unlocked(cur) ? cur : i; announce();
+  }
+  function say(text) { notice = text; noticeT = 1.6; }
+  function restart() { game.attempts++; game.reset(); R.snapCamera(); R.clearFx(); overlay = null; newBest = false; winDelay = -1; clearKeys(); }
+  function pause() { if (scene === 'game' && !overlay && game.state !== 'won') { overlay = 'pause'; sel = 0; clearKeys(); announce(); } }
+  function activate(id) {
+    if (id === 'play' && !unlocked(sel)) { Sfx.play('locked'); return; }
+    Sfx.play('select');
+    switch (id) {
+      case 'start': if (saved.played) openSelect(); else startLevel(0); break;
+      case 'play': startLevel(sel); break;
+      case 'next': startLevel(cur + 1); break;
+      case 'levels': openSelect(); break;
+      case 'clear':
+        if (!confirmClear) { confirmClear = true; break; }
+        saved.levels = []; saved.played = false; save(saved); confirmClear = false; say(str().dataCleared); break;
+      case 'options': go('options'); sel = 0; break;
+      case 'lang': setLang(lang === 'ja' ? 'en' : 'ja'); break;
+      case 'sound': saved.muted = Sfx.toggle(); save(saved); break;
+      case 'back': go('title'); sel = 1; break;
+      case 'title': go('title'); sel = 0; break;
+      case 'resume': overlay = null; break;
+      case 'restart': case 'retry': restart(); break;
+    }
+    announce();
+  }
+
+  // ---------- input ----------
+  const inp = { left: false, right: false, jump: false, jumpPressed: false, lastDir: 1 };
+  const MAP = { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', ArrowUp: 'jump', KeyW: 'jump', Space: 'jump' };
+  function press(k, down) {
+    if (k === 'jump') { if (down && !inp.jump) inp.jumpPressed = true; inp.jump = down; }
+    else { if (down && !inp[k]) inp.lastDir = k === 'right' ? 1 : -1; inp[k] = down; }
+  }
+  function clearKeys() { inp.left = inp.right = inp.jump = inp.jumpPressed = false; }
+  function menuKey(e) {
+    const c = e.code, its = items(), horiz = overlay === 'win' || scene === 'select';
+    const up = c === 'ArrowUp' || c === 'KeyW', down = c === 'ArrowDown' || c === 'KeyS', left = c === 'ArrowLeft' || c === 'KeyA', right = c === 'ArrowRight' || c === 'KeyD';
+    const ok = c === 'Enter' || c === 'Space' || c === 'NumpadEnter', back = c === 'Escape' || c === 'Backspace';
+    if (up || down || left || right || ok || back) e.preventDefault();
+    if (e.repeat && (ok || back)) return;
+    if ((up && !horiz) || (left && horiz)) select((sel + its.length - 1) % its.length);
+    else if ((down && !horiz) || (right && horiz)) select((sel + 1) % its.length);
+    else if ((left || right) && its[sel] && its[sel].value !== undefined) activate(its[sel].id);
+    else if (ok && its[sel]) activate(its[sel].id);
+    else if (back) { if (scene === 'options') activate('back'); else if (scene === 'select') activate('title'); else if (overlay === 'pause') activate('resume'); else if (overlay === 'win') activate('levels'); }
+    else if (scene === 'select' && /^Digit[1-9]$/.test(c) && +c.slice(5) <= LEVELS.length) select(+c.slice(5) - 1);
+    else if (c === 'KeyR' && scene === 'game') restart();
+  }
+  window.addEventListener('keydown', e => {
+    Sfx.init();
+    if (e.code === 'KeyM' && !e.repeat) { saved.muted = Sfx.toggle(); save(saved); return; }
+    if (e.code === 'KeyH' && !e.repeat) { window.DEBUG = !window.DEBUG; return; }
+    if (inMenu()) return menuKey(e);
+    if (scene !== 'game') return;
+    const k = MAP[e.code];
+    if (k) { e.preventDefault(); if (!e.repeat) press(k, true); return; }
+    if (e.repeat) return;
+    if (e.code === 'KeyR') { e.preventDefault(); restart(); }
+    else if (e.code === 'Escape' || e.code === 'KeyP') pause();
+  });
+  window.addEventListener('keyup', e => { const k = MAP[e.code]; if (k) press(k, false); });
+  window.addEventListener('blur', () => { clearKeys(); if (game.state === 'playing') pause(); });
+
+  const toBuf = e => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * BW, y: (e.clientY - r.top) / r.height * BH }; };
+  const hitAt = p => hits.find(h => p.x >= h.x && p.x < h.x + h.w && p.y >= h.y && p.y < h.y + h.h);
+  canvas.addEventListener('pointermove', e => { if (!inMenu()) return; const h = hitAt(toBuf(e)); if (h) select(h.i); });
+  canvas.addEventListener('pointerdown', e => {
+    canvas.focus(); Sfx.init();
+    if (!inMenu()) return;
+    const h = hitAt(toBuf(e)); if (!h) return;
+    sel = h.i; const it = items()[h.i]; if (it) activate(it.id);
+  });
+  for (const btn of document.querySelectorAll('[data-k]')) {
+    const k = btn.dataset.k;
+    const on = e => { e.preventDefault(); Sfx.init(); if (k === 'pause') { if (scene === 'game' && !overlay) pause(); else if (overlay === 'pause') activate('resume'); } else if (!inMenu()) press(k, true); btn.classList.add('on'); };
+    const off = e => { e.preventDefault(); if (k !== 'pause') press(k, false); btn.classList.remove('on'); };
+    btn.addEventListener('pointerdown', on); btn.addEventListener('pointerup', off); btn.addEventListener('pointercancel', off); btn.addEventListener('pointerleave', off);
+  }
+
+  // ---------- layout: keep pixels as even as the space allows ----------
+  function fit() {
+    const main = stage.parentElement, cs = getComputedStyle(main);
+    const availW = main.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const availH = Math.max(180, window.innerHeight - legend.offsetHeight - 40);
+    const dpr = window.devicePixelRatio || 1;
+    let w = Math.min(availW, availH * BW / BH);
+    const k = w * dpr / BW, ki = Math.floor(k);
+    if (ki >= 1 && ki / k > 0.8) w = ki * BW / dpr;
+    stage.style.width = w + 'px'; stage.style.height = (w * BH / BW) + 'px';
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(w * BH / BW * dpr);
+  }
+  window.addEventListener('resize', fit);
+
+  // ---------- loop ----------
+  const STEP = 1 / 120;
+  let last = performance.now(), acc = 0;
+  function uiState() {
+    const s = str();
+    return { scene, overlay: winDelay < 0 ? overlay : null, lang, str: s, items: items(), sel, focused: document.hasFocus(),
+      showIntro, result: game.result, newBest, best: progress(cur).best || 0, level: cur, levelName: LEVELS[cur].name[lang],
+      progress: LEVELS.map((_, i) => progress(i)), dev, notice: noticeT > 0 ? notice : '' };
+  }
+  function loop(now) {
+    const dt = Math.min(0.1, (now - last) / 1000); last = now; noticeT -= dt;
+    const running = scene === 'game' && overlay !== 'pause';
+    if (scene === 'game' && !document.hasFocus() && game.state === 'playing') pause();
+    if (running) {
+      acc += dt;
+      while (acc >= STEP) {
+        game.step(STEP, inp); inp.jumpPressed = false; acc -= STEP;
+        for (const e of game.events) {
+          R.onEvent(e, str()); Sfx.play(e.type, e);
+          if (e.type === 'start') showIntro = false;
+          if (e.type === 'win') {
+            const r = game.result, pr = progress(cur);
+            newBest = !pr.best || r.elapsed < pr.best;
+            if (newBest) pr.best = r.elapsed;
+            pr.cleared = true; pr.whites = Math.max(pr.whites || 0, r.whites); save(saved);
+            winDelay = 0.7;
+          }
+        }
+        game.events.length = 0;
+      }
+      if (winDelay >= 0 && (winDelay -= dt) < 0) { overlay = 'win'; sel = 0; clearKeys(); announce(); }
+    } else acc = 0;
+    hits = R.frame(dt, running ? acc / STEP : 1, uiState());
+    requestAnimationFrame(loop);
+  }
+  window.__cf = { game, R, set: (sc, ov) => { scene = sc; overlay = ov || null; } };
+  applyLang(); loadFonts(); fit(); announce();
+  requestAnimationFrame(loop);
+})();
+
+</script>
+</body>
+</html>
